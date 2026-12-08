@@ -25,7 +25,7 @@ env:
 jobs:
   compile:
     name: Build and publish DeepSelect HCU (${{ matrix.dtk }}, torch ${{ matrix.torch_version }})
-    runs-on: [self-hosted, hygon-build]
+    runs-on: hygon-build
     timeout-minutes: 180
     strategy:
       fail-fast: false
