@@ -112,14 +112,13 @@ def build_on_hcu_platform():
 
     archs = os.environ.get("PYTORCH_ROCM_ARCH", "gfx936;gfx938").replace(" ", ";").split(";")
     lib_dirs = library_paths(device_type="cuda")
-    hip_runtime = "galaxyhip" if any((Path(d) / "libgalaxyhip.so").is_file() for d in lib_dirs) else "amdhip64"
     extension = CppExtension(
         name="deep_select.deep_select_hcu",
         sources=["csrc/api.cpp", "csrc/hcu_kernels/topk_select_hcu.cu"],
         include_dirs=[str(Path(__file__).resolve().parent / path) for path in
                       ("csrc", "csrc/3rdparty/kerutils/include")] + include_paths(device_type="cuda"),
         library_dirs=lib_dirs,
-        libraries=[hip_runtime, "c10_hip", "torch_hip"],
+        libraries=["galaxyhip", "c10_hip", "torch_hip"],
         depends=[
             "csrc/structs.h", "csrc/dispatch_utils.h", "csrc/hcu_kernels/topk_select_hcu.h",
             "csrc/hcu_kernels/topk_epilogue.cuh", "csrc/hcu_kernels/staged_tiles.cuh",
