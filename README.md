@@ -1,103 +1,22 @@
-# DeepSelect
+# DeepSelect-das
 
-DeepSelect is a high performance implementation of the TopK kernel used in DeepSeek Sparse Attention (DSA) (which is used in DeepSeek V3.2, DeepSeek V4, and DeepSeek V4.1 models) and the sampler. It supports NVIDIA CUDA and Huawei Ascend platforms, and achieves 2 ~ 20x speedup compared to vanilla `torch.topk`.
+DeepSelect-das adapts [DeepSelect](https://github.com/deepseek-ai/DeepSelect) TopK kernels to Hygon HCU. Its native DTK/HIP backend targets `gfx936` and `gfx938` and uses the upstream `deep_select.topk` Python API. It covers the lightning indexer in DeepSeek Sparse Attention (DSA) and FP32 scores used in sampling.
 
-DeepSelect 是为 DeepSeek 稀疏注意力（DeepSeek Sparse Attention, DSA）和采样器（Sampler）定制的高性能 TopK 算子，支持 NVIDIA CUDA 平台与华为昇腾（Ascend）平台。与原生 `torch.topk` 相比，它可实现 2～20 倍的加速。
+DeepSelect-das 是 DeepSelect 的海光 HCU 适配版，面向 DSA 索引器和采样场景，支持 `gfx936` 和 `gfx938`，沿用上游的 Python 接口。
 
-This repository also provides an [HCU backend](#hcu) for gfx936 and gfx938 with the same Python API.
+## HCU support
 
-本仓库还提供适用于 gfx936 和 gfx938 的 [HCU 后端](#hcu)，沿用相同的 Python 接口。
+| Workload | Input dtype | Supported output modes |
+| --- | --- | --- |
+| DSA lightning indexer | `torch.bfloat16` | Unordered selection or ascending index order |
+| Sampler | `torch.float32` | Unordered selection, ascending index order, or descending score order |
 
-## HYGON Contributions
+Both workloads support `1 <= topk <= 4096`, INT32 or INT64 indices, and indices-only output with `return_value=False`. Use `end` for per-row exclusive bounds. The API supports caller-provided index buffers and per-row output index offsets. Input rows must have a contiguous last dimension and a row stride aligned to 32 bytes. Output row strides are also aligned to 32 bytes, so output tensors may be non-contiguous. Query these constraints with `deep_select.get_stride_requirement()`.
 
-Modified by Hygon Information Technology Co., Ltd.
+The [HCU implementation](csrc/hcu_kernels/topk_select_hcu.cu) uses wave64 radix selection and LDS staging. For long rows, the kernel partitions selection across workgroups and merges candidates in the same kernel. Dispatch selects the schedule based on the dtype, `topk`, and input shape.
 
-This fork is based on [DeepSelect](https://github.com/deepseek-ai/DeepSelect), branch `main`,
-at commit [`e90f113014a2b8ad49082ecc4829c4511b1e9c13`](https://github.com/deepseek-ai/DeepSelect/commit/e90f113014a2b8ad49082ecc4829c4511b1e9c13).
-The upstream project is distributed under the [MIT License](LICENSE).
-
-The HCU integration adds backend selection to the TopK dispatcher, HIP stream
-and device handling, and wheel builds for hcu.
-
-## News
-
-- 2026.11.26: We've released DeepSelect v1.1.0: Add `float32` TopK on Huawei Ascend NPU
-- 2026.09.30: We've released TopK kernels for Huawei Ascend NPU
-- 2026.09.10: We've released a brief analysis of the algorithm and its implementation: [English](docs/DeepSelect-deep-dive.md) | [中文](docs/DeepSelect-deep-dive.zh.md)
-- 2026.09.10: We've released DeepSelect v1.0.0
-
-## Supported Cases
-
-TopK workloads vary widely, and the fastest algorithm & implementation highly depends on the input dtype, `batch_size`, `vocab_size`, and `topk`. This repository only focuses on the following cases:
-
-### Lightning Indexer Scenario
-
-This scenario covers:
-- Input dtype: `torch.bfloat16`
-- `batch_size`: $1 \sim +\infty$ (both large and small batch sizes are optimized)
-- `vocab_size`: $1 \sim +\infty$ (both large and small vocabularies are optimized)
-- `topk`: small (must be $\le 4096$; larger values are not supported), mainly optimized for `topk=512` (i.e., DeepSeek V4's `topk`)
-
-Recommendations:
-- Disable `sorted_index` unless the output has to be ordered by index; enabling it costs performance.
-- Set `return_value=False` when the values are not needed. This skips the value output and is faster.
-
-### Sampling Scenario
-
-This scenario covers:
-- Input dtype: `torch.float32`
-- `batch_size`: $1 \sim +\infty$
-- `vocab_size`: around 128K
-- `topk`: small (must be $\le 4096$; larger values are not supported). Very small values of `topk` (16, 32 or 64), as used when dumping topk logits, have their own optimized tier.
-
-On Ascend, `torch.bfloat16` input supports `torch.int32` indices and no sorting by value; `torch.float32` input additionally supports `torch.int64` indices and `sorted=True`.
-
-## Performance
-
-Measured with the benchmark in [`tests/test.py`](tests/test.py)
-(`python3 tests/test.py --perf-only`), which reports the ratio against `torch.topk`
-on the same input. The metric is effective memory bandwidth: TopK does no
-floating-point math, so a FLOP rate would not be meaningful here.
-
-### Lightning Indexer Scenario (CUDA)
-
-bfloat16, `topk = 512`, one subplot per batch size.
-
-![DeepSelect vs torch.topk, bfloat16 Lightning Indexer, CUDA](assets/perf_bf16_cuda.png)
-
-### Lightning Indexer Scenario (Ascend)
-
-bfloat16, `topk = 512`, one subplot per batch size.
-
-![DeepSelect vs torch.topk, bfloat16 Lightning Indexer, Ascend](assets/perf_bf16_ascend.png)
-
-### Sampling Scenario (CUDA)
-
-float32, `vocab_size = 129280`, `topk = 512`.
-
-![DeepSelect vs torch.topk, float32 Sampling, CUDA](assets/perf_fp32_cuda.png)
-
-### Sampling Scenario (Ascend)
-
-float32, `vocab_size = 129280`, `topk = 512`.
-
-![DeepSelect vs torch.topk, float32 Sampling, Ascend](assets/perf_fp32_ascend.png)
-
-## Installation
-
-```bash
-git clone https://github.com/deepseek-ai/DeepSelect.git
-cd DeepSelect
-git submodule update --init --recursive
-pip install -v .
-```
-
-### HCU
-
-The HCU backend supports BF16 indexer scores and FP32 sampler scores on
-HIP-enabled PyTorch. The streaming kernel lives in
-[`topk_select_hcu.cu`](csrc/hcu_kernels/topk_select_hcu.cu). Its selection and
-output contracts follow the CUDA BF16, FP32 and cluster implementations.
+<details>
+<summary>HCU kernel implementation details</summary>
 
 | CUDA optimization | HCU implementation |
 | --- | --- |
@@ -115,83 +34,85 @@ non-temporal load/store hints. The two architectures have different cache
 behavior and instruction costs. For a split row the scratch payload is
 `parts * K * (sizeof(score) + 4)` bytes plus one 24-byte state per row.
 
-Build as the checkout owner. On HIP-enabled PyTorch this command puts a wheel
-with both gfx936 and gfx938 device images in `dist/`.
+</details>
+
+## Build and install on HCU
+
+Use Linux with the DTK HIP toolchain, hipCUB headers, and HIP-enabled PyTorch. Build and install the wheel in environments with matching DTK and PyTorch versions.
 
 ```bash
-python setup.py bdist_wheel
+git clone --recurse-submodules https://github.com/HYGON-AI/DeepSelect-das.git
+cd DeepSelect-das
+DEEP_SELECT_BUILD_TARGET_PLATFORM=HCU python setup.py bdist_wheel
 ```
 
-Install the new wheel by its exact filename and run the HCU tests:
+The default HCU build includes both `gfx936` and `gfx938`. Install the generated `.whl` from `dist/` with `python -m pip install`. Run the examples and tests outside the source checkout so Python imports the installed extension.
 
-```bash
-repo_dir="$PWD"
-(cd /tmp && python3 -m pytest --import-mode=importlib "$repo_dir/tests/test_hcu.py")
-```
+## Quick start
 
-Run the tests against the installed wheel from outside the source tree, or
-build the extension in place for source-tree development. HCU input and output
-row strides are aligned to 32 bytes. Both index dtypes, per-row lengths and
-offsets, index sorting, and indices-only output are supported. Value sorting
-requires FP32. NaN reporting follows the CUDA convention for short rows and
-the first output index. Performance measurements above are specific to their listed platforms.
-
-## Usage
+This example returns the selected DSA indices in ascending index order. HIP-enabled PyTorch uses `device="cuda"` for HCU tensors.
 
 ```python
 import torch
+
 import deep_select
 
-# input: (batch_size, vocab_size), torch.bfloat16 or torch.float32.
-# Its row stride must be a multiple of `deep_select.get_stride_requirement()[0]` bytes, and its last dimension must be contiguous.
-batch_size, vocab_size, topk = 4, 204800, 1024
-
-x = torch.randn(batch_size, vocab_size, dtype=torch.bfloat16, device="cuda")
-
-values, indices = deep_select.topk(
-    x,
-    topk,
-    sorted=False,              # sort the result by values in descending order (only supported for float32 input)
-    sorted_index=True,         # return each row's indices in ascending order
-    indices_type=torch.int32,  # torch.int32 or torch.int64 (Ascend: int32 only for bfloat16 input)
-    return_value=True,         # False skips the value output (~10% faster)
+scores = torch.randn((4, 4096), dtype=torch.bfloat16, device="cuda")
+_, indices = deep_select.topk(
+    scores,
+    512,
+    sorted_index=True,
+    indices_type=torch.int32,
+    return_value=False,
 )
-# values:  (batch_size, topk) of x.dtype
-# indices: (batch_size, topk) of indices_type
+assert indices.shape == (4, 512)
 ```
 
-The row stride of the input tensor (`x`) must be aligned to `deep_select.get_stride_requirement()[0]` bytes. For unaligned inputs, padding is necessary.
+For FP32 sampling, use `sorted=True` for descending score order and leave `sorted_index=False`. For variable-length rows, pass an INT32 device tensor as `end`. Rows with fewer than `topk` valid entries are padded using `idx_oob_fill_value` and `value_oob_fill_value`. The [Python interface](deep_select/interface.py) documents the full signature, alignment, and NaN handling.
 
-Both outputs are allocated by the call, and their strides are aligned to `deep_select.get_stride_requirement()[1]` bytes (so they may be non-contiguous). Pass `output_idx=` to write indices into a buffer you own, and that buffer must satisfy the same stride requirement.
+## Validate on HCU
 
-For the full signature, see [`deep_select/interface.py`](deep_select/interface.py).
+From the repository root, run these tests against the installed wheel. The suite covers ragged rows, cutoff ties, index dtypes, output ordering, and long-row selection.
 
-### Variable-length rows
-
-`end` sets a per-row upper bound (exclusive). Rows shorter than `topk` are padded with
-`value_oob_fill_value` / `idx_oob_fill_value`:
-
-```python
-batch_size, vocab_size = 2, 129280   # 129280 is a multiple of 256, so float32 is fine
-x = torch.randn(batch_size, vocab_size, dtype=torch.float32, device="cuda")
-
-end = torch.tensor([129280, 100000], dtype=torch.int32, device="cuda")  # (batch_size,)
-values, indices = deep_select.topk(x, 1000, end=end, sorted=True,
-                                   indices_type=torch.int64)
+```bash
+repo_dir="$PWD"
+(cd /tmp && python -m pytest -q --import-mode=importlib "$repo_dir/tests/test_hcu.py")
 ```
 
-### NaN handling
+## Upstream Attribution
 
-NaN checking is always on. With the default `abort_when_nan_found=True` the kernel invokes `trap()` and aborts. For the CUDA implementation, rows whose length is `<= topk` are never NaN-checked.
+| Item | Upstream baseline |
+| --- | --- |
+| Project | [DeepSeek DeepSelect](https://github.com/deepseek-ai/DeepSelect) |
+| Branch | `main` |
+| Commit | [`e90f113014a2b8ad49082ecc4829c4511b1e9c13`](https://github.com/deepseek-ai/DeepSelect/commit/e90f113014a2b8ad49082ecc4829c4511b1e9c13) |
+| License | [MIT](LICENSE) |
+
+Modified by Hygon Information Technology Co., Ltd. The HCU adaptation adds the HIP TopK kernels, backend dispatch, stream and device support, and HCU wheel builds. The original DeepSeek copyright and license are in [LICENSE](LICENSE).
+
+The upstream algorithm notes are available in [English](docs/DeepSelect-deep-dive.md) and [中文](docs/DeepSelect-deep-dive.zh.md). The [upstream README](https://github.com/deepseek-ai/DeepSelect/blob/e90f113014a2b8ad49082ecc4829c4511b1e9c13/README.md) includes release history and general usage.
+
+| Upstream benchmark | CUDA | Ascend |
+| --- | --- | --- |
+| BF16 lightning indexer | [CUDA results](assets/perf_bf16_cuda.png) | [Ascend results](assets/perf_bf16_ascend.png) |
+| FP32 sampler | [CUDA results](assets/perf_fp32_cuda.png) | [Ascend results](assets/perf_fp32_ascend.png) |
+
+These results were measured on the platforms listed above.
+
+## Third-Party Notices
+
+- The CUDA backend uses the [NVIDIA CUTLASS submodule](https://github.com/NVIDIA/cutlass/tree/ae6bccf341fb4410241f696ba06873023d5ce4ed) pinned by this checkout. See the [CUTLASS license](https://github.com/NVIDIA/cutlass/blob/ae6bccf341fb4410241f696ba06873023d5ce4ed/LICENSE.txt).
+- The source tree includes [Kerutils](csrc/3rdparty/kerutils/README.md) for low-level and tensor helpers.
+- The HCU backend uses hipCUB headers from the HIP toolchain. PyTorch, hipCUB, and other external dependencies are distributed under their respective terms.
 
 ## Citation
 
-```text
+```bibtex
 @misc{deepselect2026,
     title={DeepSelect: High-Performance TopK Kernels for DeepSeek Sparse Attention and Sampling},
     author={Yi Qian and Shengyu Liu and Yichen Li},
     year={2026},
-    publisher = {GitHub},
-    howpublished = {\url{https://github.com/deepseek-ai/DeepSelect}},
+    publisher={GitHub},
+    howpublished={\url{https://github.com/deepseek-ai/DeepSelect}},
 }
 ```
