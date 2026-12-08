@@ -263,3 +263,64 @@ def test_multiwave_and_dense_selection(dtype, k, rows, width):
         ref = torch.argsort(scores[row, :end].float(), stable=True, descending=True)[:k].sort().values
         assert torch.equal(indices[row].long(), ref)
         assert torch.equal(values[row].view(bits), scores[row, ref].view(bits))
+
+
+@pytest.mark.parametrize("width", [256 * 1024, 256 * 1024 + 1])
+def test_adaptive_width_boundary(width):
+    import deep_select
+
+    k = 512
+    # Equal scores cross the selection boundary in both dispatch paths.
+    scores = torch.zeros((2, (width + 7) // 8 * 8), device="cuda")[:, :width]
+    scores[0, -8:] = 1
+    scores[1, -8:] = -1
+    _, indices = deep_select.topk(scores, k, sorted_index=True, return_value=False)
+    expected_first = list(range(k - 8)) + list(range(width - 8, width))
+    assert indices.cpu().tolist() == [expected_first, list(range(k))]
+
+
+@pytest.mark.parametrize("case,k", [("underfill", 512), ("overflow", 1024), ("narrow", 4096), ("zeros", 257)])
+def test_adaptive_proposal_exactness(case, k):
+    import deep_select
+
+    width = 8192 if case in ("narrow", "zeros") else 65539
+    if case == "narrow":
+        scores = 1 + torch.arange(width, dtype=torch.float32) * (2.0 ** -22)
+        scores[2::4096] = 2
+    elif case == "zeros":
+        scores = torch.zeros(width, dtype=torch.float32)
+        scores[::2] = -0.0
+        scores[-8:] = 1
+    else:
+        scores = torch.linspace(-1, 1, width)
+        sample = torch.arange(2048, dtype=torch.int64) * width // 2048
+        scores[sample] = (10 if case == "underfill" else -10) + torch.arange(2048) / 4096
+    stride = (width + 7) // 8 * 8
+    src = torch.empty((1, stride), device="cuda")[:, :width]
+    src[0].copy_(scores)
+    values, indices = deep_select.topk(src, k, sorted=True, indices_type=torch.int32)
+    expected = torch.argsort(scores, descending=True, stable=True)[:k]
+    assert indices[0].tolist() == expected.tolist()
+    assert torch.equal(values[0].cpu().view(torch.int32), scores[expected].view(torch.int32))
+
+
+def test_adaptive_sample_nan_contract():
+    import deep_select
+
+    k, width = 512, 65536
+    scores = torch.zeros((2, width), device="cuda")
+    scores[:, 5] = float("nan")
+    end = torch.tensor([k, width], dtype=torch.int32, device="cuda")
+    output = torch.full((2, k), -37, dtype=torch.int64, device="cuda")
+    _, indices = deep_select.topk(
+        scores,
+        k,
+        end=end,
+        output_idx=output,
+        sorted_index=True,
+        return_value=False,
+        abort_when_nan_found=False,
+    )
+    assert indices[0].tolist() == list(range(k))
+    assert indices[1, 0].item() == 0x3F3F3F3F
+    assert indices[1, 1:].eq(-37).all().item()
