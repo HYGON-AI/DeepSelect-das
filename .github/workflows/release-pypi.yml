@@ -1,0 +1,126 @@
+name: release-pypi
+
+on:
+  push:
+    branches:
+      - main
+  # Manual runs build wheels without publishing them, matching faiss-das.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: deepselect-das-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  MAX_JOBS: "32"
+  DEEP_SELECT_BUILD_TARGET_PLATFORM: HCU
+  PYTORCH_ROCM_ARCH: "gfx936;gfx938"
+
+jobs:
+  compile:
+    name: Build and publish DeepSelect HCU (${{ matrix.dtk }}, torch ${{ matrix.torch_version }})
+    runs-on: [self-hosted, hygon-build]
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk: dtk2604
+            dtk_version: "2604"
+            torch_version: "2.11"
+            image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
+            dtk_index: nightly/dtk2604/+simple/
+          - dtk: dtk2610
+            dtk_version: "2610"
+            torch_version: "2.13"
+            image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
+            dtk_index: nightly/dtk2610/+simple/
+    defaults:
+      run:
+        working-directory: deepselect
+    container:
+      image: ${{ vars.HARBOR_SITE }}/${{ matrix.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Configure pip
+        shell: bash
+        env:
+          DTK_INDEX: ${{ env.PYPI_URL }}/${{ matrix.dtk_index }}
+        run: |
+          set -euo pipefail
+          trusted_host="${DTK_INDEX#*://}"
+          trusted_host="${trusted_host%%/*}"
+          trusted_host="${trusted_host%%:*}"
+          mkdir -p ~/.pip
+          printf '%s\n' '[global]' "index-url = ${DTK_INDEX}" \
+            "trusted-host = ${trusted_host}" > ~/.pip/pip.conf
+
+      - name: Verify DTK and install build dependencies
+        shell: bash
+        env:
+          TORCH_VERSION: ${{ matrix.torch_version }}
+        run: |
+          set -euo pipefail
+          test -f /opt/dtk/env.sh
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          hipcc --version
+          python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
+          python3 -m pip install --no-cache-dir numpy setuptools wheel packaging ciupload
+          python3 -c "import torch, triton; assert torch.version.hip, 'HIP-enabled PyTorch is required'; print('torch:', torch.__version__, 'HIP:', torch.version.hip, 'triton:', triton.__version__)"
+
+      - name: Build HCU wheel (gfx936 and gfx938)
+        shell: bash
+        run: bash .github/scripts/build_deepselect.sh
+
+      - name: Apply DAS local version to wheel
+        shell: bash
+        env:
+          DTK_VERSION: ${{ matrix.dtk_version }}
+          GIT_COMMIT: ${{ github.sha }}
+          TORCH_VERSION: ${{ matrix.torch_version }}
+        run: |
+          set -euo pipefail
+          repair_args=(
+            --dtk_version "${DTK_VERSION}"
+            --torch_version "${TORCH_VERSION}"
+            --git_commit "${GIT_COMMIT:0:6}"
+            --outputdir output
+          )
+          CIUpload REPAIR "${repair_args[@]}" -f dist/*.whl
+
+      - name: Upload NIGHTLY package
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+          DTK_VERSION: ${{ matrix.dtk_version }}
+        run: |
+          set -euo pipefail
+          : "${PYPI_URL:?PYPI_URL must be configured}"
+          : "${PYPI_PASSWORD:?PYPI_PASSWORD must be configured}"
+          CIUpload NIGHTLY \
+            --devpi_url "${PYPI_URL}" \
+            --dtk_version "${DTK_VERSION}" \
+            --password "${PYPI_PASSWORD}" \
+            --record \
+            -f output/*.whl
+
+      - name: Clean workspace
+        if: always()
+        shell: bash
+        run: git clean -ffdx
