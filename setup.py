@@ -114,7 +114,9 @@ def build_on_hcu_platform():
     lib_dirs = library_paths(device_type="cuda")
     extension = CppExtension(
         name="deep_select.deep_select_hcu",
-        sources=["csrc/api.cpp", "csrc/hcu_kernels/topk_select_hcu.cu"],
+        sources=[
+            "csrc/api.cpp", "csrc/hcu_kernels/topk_select_hcu.cu", "csrc/hcu_kernels/adaptive_topk.cu",
+        ],
         include_dirs=[str(Path(__file__).resolve().parent / path) for path in
                       ("csrc", "csrc/3rdparty/kerutils/include")] + include_paths(device_type="cuda"),
         library_dirs=lib_dirs,
@@ -337,5 +339,6 @@ setup(
     packages=find_packages(include=['deep_select']),
     ext_modules=ext_modules,
     cmdclass={"build_ext": build_ext},
+    license_files=["LICENSE", "csrc/hcu_kernels/LICENSE.adaptive-topk"],
     zip_safe=False,
 )

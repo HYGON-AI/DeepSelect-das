@@ -256,6 +256,12 @@ void topk(
                 (!output_idx_offset || output_idx_offset->device() == input.device()), "all tensors must share one HCU");
     TORCH_CHECK(batch_size <= 1 || output_index.stride(0) >= topk, "overlapping output index rows");
     if (batch_size == 0) return;
+    if (vocab_size <= topk_select_hcu::adaptive_max_width) {
+        topk_select_hcu::run_adaptive_topk(args, value_t == at::kBFloat16, output_index_t == at::kLong);
+        const auto error = hipGetLastError();
+        TORCH_CHECK(error == hipSuccess, hipGetErrorString(error));
+        return;
+    }
     const int cus = at::cuda::getDeviceProperties(input.get_device())->multiProcessorCount;
     const int part_size = topk <= 1024 ? 4096 : 4 * topk;
     int parts = 1;
