@@ -28,7 +28,7 @@ jobs:
         github.event.label.name == 'ready-hcu' &&
         contains(github.event.pull_request.labels.*.name, 'ready-hcu')
       }}
-    runs-on: [self-hosted, hygon-build]
+    runs-on: hygon-build
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -135,7 +135,7 @@ jobs:
     name: Test DeepSelect HCU (${{ matrix.dtk }}, torch ${{ matrix.torch_version }}, 1 card)
     needs: compile
     if: ${{ needs.compile.result == 'success' }}
-    runs-on: [self-hosted, hygon-bw1100-1card]
+    runs-on: hygon-bw1100-1card
     timeout-minutes: 180
     strategy:
       fail-fast: false
