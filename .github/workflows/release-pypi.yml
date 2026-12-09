@@ -34,11 +34,13 @@ jobs:
           - dtk: dtk2604
             dtk_version: "2604"
             torch_version: "2.11"
+            triton_version: "3.6.0"
             image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2604/+simple/
           - dtk: dtk2610
             dtk_version: "2610"
             torch_version: "2.13"
+            triton_version: "3.7.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2610/+simple/
     defaults:
@@ -71,6 +73,7 @@ jobs:
         shell: bash
         env:
           TORCH_VERSION: ${{ matrix.torch_version }}
+          TRITON_VERSION: ${{ matrix.triton_version }}
         run: |
           set -euo pipefail
           test -f /opt/dtk/env.sh
@@ -80,6 +83,7 @@ jobs:
           hipcc --version
           python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
           python3 -m pip install --no-cache-dir numpy setuptools wheel packaging ciupload
+          python3 -m pip install --no-cache-dir "triton==${TRITON_VERSION}"
           python3 -c "import torch, triton; assert torch.version.hip, 'HIP-enabled PyTorch is required'; print('torch:', torch.__version__, 'HIP:', torch.version.hip, 'triton:', triton.__version__)"
 
       - name: Build HCU wheel (gfx936 and gfx938)
