@@ -9,7 +9,7 @@ struct ClusterState {
     unsigned pivot, quota, split;
 };
 
-inline constexpr uint32_t adaptive_max_width = 256 * 1024;
+inline constexpr uint32_t adaptive_max_width = 2 * 1024 * 1024;
 
 void run_adaptive_topk(const TopkSelectArgs& args, bool bf16, bool index64);
 
