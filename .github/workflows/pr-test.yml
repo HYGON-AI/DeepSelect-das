@@ -1,10 +1,10 @@
 name: pr-test
 
 on:
-  pull_request_target:
+  pull_request:
     branches:
       - main
-    types: [labeled]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -22,12 +22,6 @@ env:
 jobs:
   compile:
     name: Build DeepSelect HCU (${{ matrix.dtk }}, torch ${{ matrix.torch_version }})
-    if: >-
-      ${{
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ready-hcu' &&
-        contains(github.event.pull_request.labels.*.name, 'ready-hcu')
-      }}
     runs-on: hygon-build
     timeout-minutes: 180
     strategy:
@@ -37,11 +31,13 @@ jobs:
           - dtk: dtk2604
             dtk_version: "2604"
             torch_version: "2.11"
+            triton_version: "3.6.0"
             image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2604/+simple/
           - dtk: dtk2610
             dtk_version: "2610"
             torch_version: "2.13"
+            triton_version: "3.7.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2610/+simple/
     env:
@@ -57,19 +53,6 @@ jobs:
         with:
           path: deepselect
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.base.sha }}
-
-      - name: Merge approved PR revision locally
-        shell: bash
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin "${PR_BASE_SHA}" "${PR_HEAD_SHA}"
-          git checkout --detach "${PR_BASE_SHA}"
-          git -c user.name=github-actions -c user.email=ci@github \
-            merge --no-ff --no-edit "${PR_HEAD_SHA}"
 
       - name: Configure pip
         shell: bash
@@ -88,6 +71,7 @@ jobs:
         shell: bash
         env:
           TORCH_VERSION: ${{ matrix.torch_version }}
+          TRITON_VERSION: ${{ matrix.triton_version }}
         run: |
           set -euo pipefail
           test -f /opt/dtk/env.sh
@@ -97,6 +81,7 @@ jobs:
           hipcc --version
           python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
           python3 -m pip install --no-cache-dir numpy setuptools wheel packaging ciupload
+          python3 -m pip install --no-cache-dir "triton==${TRITON_VERSION}"
           python3 -c "import torch, triton; assert torch.version.hip, 'HIP-enabled PyTorch is required'; print('torch:', torch.__version__, 'HIP:', torch.version.hip, 'triton:', triton.__version__)"
 
       - name: Build HCU wheel (gfx936 and gfx938)
