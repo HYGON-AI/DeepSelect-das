@@ -8,7 +8,7 @@ DeepSelect is a HIP implementation of BF16 TopK for `gfx938`, based on the DeepS
 
 - Input dtype and shape are `torch.bfloat16` and `(batch_size, vocab_size)`.
 - The input width must satisfy `vocab_size < 2**23`.
-- The default build supports `1 <= topk <= 4096` and dispatches to kernel tiers at 512, 1024, 2048, and 4096.
+- The default build supports `1 <= topk <= 4096`. The ordinary scan path dispatches to kernel tiers at 512, 1024, 2048, and 4096.
 - Output indices can be `torch.int32` or `torch.int64`. The default is `torch.int64`.
 
 Leave `sorted=False` for BF16. Enable `sorted_index` when the indices need to be returned in ascending order. Set `return_value=False` to skip writing the values and return `(None, indices)`.
@@ -28,8 +28,8 @@ Historical measurements and experiment configurations are available in the [BF16
 Build in a DTK environment with a compatible HIP build of PyTorch, Triton, and setuptools. Set `DTK_PATH` to your toolkit installation directory. The build targets `gfx938` by default and places the extension in `deep_select/`.
 
 ```bash
-git clone http://42.228.13.241:10068/dcutoolkit/deeplearing/deepselect.git
-cd deepselect
+git clone --branch master --single-branch https://github.com/HYGON-AI/DeepSelect-das.git
+cd DeepSelect-das
 
 export DTK_PATH=/opt/dtk
 export ROCM_HOME="$DTK_PATH"
@@ -39,11 +39,20 @@ DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP \
   python3 setup.py build_ext --inplace --build-temp build/dcu
 ```
 
-For a smaller development build, set `DEEP_SELECT_BUILD_MAX_TOPK=2048` to compile the 2048 tier only. This build routes all calls with `topk <= 2048` to that tier. Use a separate `--build-temp` directory when switching configurations.
+For a smaller development build, set `DEEP_SELECT_BUILD_MAX_TOPK=2048` to compile only the 2048 tier for the ordinary scan path. Calls that reach this path with `topk <= 2048` use that tier. Use a separate `--build-temp` directory when switching configurations.
 
 ## Usage
 
 HIP builds of PyTorch expose the device through `torch.cuda`, so the examples use `device="cuda"`.
+
+Partitioning is disabled by default. To enable it, set these environment variables before running your program:
+
+```bash
+export DEEP_SELECT_SPLIT_MODE=global_histogram
+export DEEP_SELECT_SPLIT_PARTS=inf
+```
+
+The operator selects an applicable path based on the input dimensions and options, falling back to the ordinary scan when needed. Short-row paths are enabled by default. The same environment settings apply to benchmark and test commands.
 
 ```python
 import torch

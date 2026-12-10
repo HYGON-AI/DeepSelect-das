@@ -10,25 +10,16 @@
 #include "cuda_kernels/config.h"
 #include "cuda_kernels/bit_utils.cuh"
 #include "cuda_kernels/intrinsic.h"
+#include "cuda_kernels/index_sort.cuh"
 
 namespace topk_select_common {
 
-// Block barrier with the required LDS drain before the barrier.  The normal
-// __syncthreads() lowering also emits an unconditional post-barrier
-// lgkmcnt(0); this form keeps the ordering fence while avoiding that redundant
-// wait for the sorting path.
-__device__ __forceinline__
-void sort_block_barrier() {
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile(
-        "s_waitcnt lgkmcnt(0)\n\t"
-        "s_barrier\n\t"
-        :
-        :
-        : "memory"
-    );
-    __builtin_amdgcn_sched_barrier(0);
-}
+struct NoSharedScanThreshold {
+    __device__ __forceinline__ void publish(uint32_t) {}
+    __device__ __forceinline__ uint32_t filter(uint32_t local_threshold) const {
+        return local_threshold;
+    }
+};
 
 // [EXPERIMENT] reg_surv storage, templated on SURV_PER_THREAD. Generic case
 // (N != 8) keeps the plain array -- unchanged for K=512/1024/4096. The N=8
@@ -956,35 +947,7 @@ public:
 
                 __syncthreads();
 
-                for (uint32_t width = 2; width <= MAX_TOPK; width <<= 1) {
-                    for (uint32_t distance = width >> 1; distance > 0; distance >>= 1) {
-                        for (uint32_t i = threadIdx.x; i < MAX_TOPK; i += NUM_THREADS) {
-                            const uint32_t partner = i ^ distance;
-
-                            if (partner > i) {
-                                const uint32_t index_a = sort_indices[i];
-                                const uint32_t index_b = sort_indices[partner];
-                                const bool ascending = (i & width) == 0;
-                                const bool do_swap = ascending ? index_a > index_b : index_a < index_b;
-                                if (do_swap) {
-                                    const uint16_t value_a = sort_values[i];
-                                    const uint16_t value_b = sort_values[partner];
-
-                                    sort_indices[i] = index_b;
-                                    sort_indices[partner] = index_a;
-
-                                    sort_values[i] = value_b;
-                                    sort_values[partner] = value_a;
-                                }
-                            }
-                        }
-
-                        // Every distance step remains a workgroup synchronization
-                        // point.  The custom form removes only the redundant
-                        // post-barrier lgkmcnt wait emitted by __syncthreads().
-                        sort_block_barrier();
-                    }
-                }
+                sort_indices_wave<MAX_TOPK, NUM_THREADS>(sort_indices, sort_values, args.topk);
 
                 for (uint32_t pos = threadIdx.x;
                     pos < args.topk;
@@ -1236,7 +1199,8 @@ public:
     template<bool USE_CLUSTER_ADDRESSING, uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
     PivotAndQuota compute_pivot_and_quota(uint32_t topk, const nv_bfloat162 (&values)[N],
-                                       uint32_t num_values, uint32_t warp_idx, uint32_t lane_idx, SharedMemoryPlanBase &smem) {
+                                       uint32_t num_values, uint32_t warp_idx, uint32_t lane_idx,
+                                       SharedMemoryPlanBase &smem, uint32_t padding_count) {
         if (warp_idx == 0) {
             Base::template find_pivot_in_histogram_16lane<false>(smem, smem.reconstruct_bucket_counter[0], topk, lane_idx);
         }
@@ -1245,6 +1209,8 @@ public:
         uint32_t num_elem_should_select_in_pivot_bucket = smem.reconstruct_num_should_select;
 
         histogram_radix_lsb_for_pivot_msb<USE_CLUSTER_ADDRESSING, N, NUM_PACKED_VALUES_ALIGNMENT>(smem.reconstruct_bucket_counter[1], pivot_hi8, values, num_values);
+        if (padding_count && pivot_hi8 == (distort<uint16_t>(PLACEHOLDER) >> 8))
+            atomicSub(smem.reconstruct_bucket_counter[1] + (distort<uint16_t>(PLACEHOLDER) & 255), padding_count);
         __syncthreads();
 
 
@@ -1258,6 +1224,10 @@ public:
         uint32_t pivot_value_x2_bits = ((uint32_t)pivot_value << 16) | pivot_value;
 
         auto census = get_census_counts<N, NUM_PACKED_VALUES_ALIGNMENT>(values, num_values, pivot_value_x2_bits);
+        const uint16_t padding_key = distort<uint16_t>(PLACEHOLDER);
+        const uint16_t pivot_key = distort<uint16_t>(uint16_t(pivot_value_x2_bits));
+        census.cnt_gt -= padding_count * uint32_t(padding_key > pivot_key);
+        census.cnt_eq -= padding_count * uint32_t(padding_key == pivot_key);
 
         static_assert(NUM_WARPS <= NUM_RECONSTRUCT_BUCKETS);
         auto eqgt = Base::compute_equal_quota_and_prefix(census.cnt_gt, census.cnt_eq, topk, warp_idx, lane_idx, smem.reconstruct_bucket_counter[0]);
@@ -1273,7 +1243,8 @@ public:
     //
     // Returns the number of real selected pairs in the final survivor buffer; this is normally
     // `topk`, but can be smaller in a cluster CTA whose local range has fewer real elements.
-    template<bool USE_CLUSTER_ADDRESSING, typename IsWarpActiveF>
+    template<bool USE_CLUSTER_ADDRESSING, typename IsWarpActiveF,
+             typename ThresholdPolicy = NoSharedScanThreshold>
     static __device__ __forceinline__
     uint32_t scan_segs(SharedMemoryPlanBase &smem,
                        // [GX938-PORT] tma_params removed; scan_segs now takes row_base from args.
@@ -1287,7 +1258,8 @@ public:
                        uint32_t num_local_tail_elems,
                        bool &have_nan,
                        RegSurvStorage<SURV_PER_THREAD> &reg_surv,  // [GX938-PORT] per-thread register survivor arrays [2][SURV_PER_THREAD]
-                       IsWarpActiveF &&is_warp_active_f) {
+                       IsWarpActiveF &&is_warp_active_f,
+                       ThresholdPolicy threshold_policy = {}) {
         uint32_t num_local_elems_padded = num_local_tail_elems_padded + num_local_perm_segs * NUM_ELEMS_PER_SEG;
         // MAX_TOPK and B only coincide on the 2048 tier;
         // the main-loop work covers [MAX_TOPK, num_local_elems_padded).
@@ -1308,10 +1280,6 @@ public:
 
         // Init phase
         if constexpr (USE_REGISTER_MAIN_SCAN) {
-            // All valid rows reaching scan_segs have end_vocab_idx > topk.
-            // With the 2048 path's linear visit order, the first round holds
-            // at least topk real values.  Seed the survivor registers directly
-            // and let reconstruct(0) establish the first exact pivot.
             if (num_local_elems_padded != 0) {
                 alignas(16) ValueT seed_values[SURV_PER_THREAD];
                 const uint32_t base = threadIdx.x * SURV_PER_THREAD;
@@ -1349,46 +1317,26 @@ public:
         // at most 512 candidates per wave; reconstruct before the next round
         // whenever its register pool has grown beyond 512.
         uint64_t reg_incoming[16];
-        uint32_t wave_incoming_len = 0;
         uint32_t lane_incoming_len = 0;
         bool register_seed_pending = USE_REGISTER_MAIN_SCAN;
         static_assert(NUM_THREADS == 256 && NUM_WARPS == 4);
         static_assert(NUM_ELEMS_PER_THREAD_PER_ROUND == 8);
 
-        // Re-select the top-k elements from the smem.surviving_topk_pairs[survivor_buf_idx][:num_survivors] + smem.incoming_topk_pairs[:num_incomers],
-        // Write the selected pairs into the other survivor buffer, and return the new pivot
-        auto reconstruct = [&](uint32_t cur_extra_len) -> uint32_t {
-            uint32_t tid = threadIdx.x;
-            Base::clear_reconstruct_histograms(smem, tid);
+        auto reconstruct = [&]() -> uint32_t {
+            Base::clear_reconstruct_histograms(smem, threadIdx.x);
 
-            uint32_t padded_extra_len = ku::ceil(cur_extra_len, 2u);    // Since we process elements in pairs (uint32_t)
             // The histogram clear above must complete across the whole block
             // before any wave starts its atomic histogram updates.
             __syncthreads();
 
-            // units [0, MAX_TOPK/2): the current survivor buffer
-            // The rest: incomers
-            uint32_t num_uint32 = (MAX_TOPK + padded_extra_len) / 2;
-            uint32_t num_uint32_per_thread = ku::ceil_div(num_uint32, (uint32_t)NUM_THREADS) | 1u;   // force odd => bank-conflict-free smem gathers
-            uint32_t unit_base = tid * num_uint32_per_thread;
-            uint32_t num_my_units = unit_base < num_uint32 ? min(num_uint32_per_thread, num_uint32 - unit_base) : 0u;
-            const uint32_t survivor_base = tid * SURV_PER_THREAD;
+            const uint32_t survivor_base = threadIdx.x * SURV_PER_THREAD;
             const uint32_t valid_survivor_pairs = register_seed_pending
                 ? SURV_PER_THREAD
                 : (survivor_base < topk
                     ? min(SURV_PER_THREAD, topk - survivor_base) : 0u);
             const uint32_t survivor_units = (valid_survivor_pairs + 1) / 2;
             const uint32_t incoming_units = (lane_incoming_len + 1) / 2;
-            {
-                // The instantiated register layout is sized for MAX_TOPK, but
-                // runtime topk may be smaller (for example 1231 on the 2048
-                // instance).  Only this thread's prefix of the survivor array
-                // is valid; the remaining seed/old slots must not enter the
-                // histogram or tie quota.
-                const uint32_t valid_pairs = lane_incoming_len;
-                num_my_units = (valid_survivor_pairs + 1) / 2
-                    + (valid_pairs + 1) / 2;
-            }
+            const uint32_t num_my_units = survivor_units + incoming_units;
 
             auto pack_pair_words = [](uint64_t a, uint64_t b, uint32_t words[4]) {
                 words[0] = static_cast<uint32_t>(a);
@@ -1442,10 +1390,14 @@ public:
             }
 
             histogram_radix_msb(smem.reconstruct_bucket_counter[0], values, num_my_units);
+            const uint32_t padding_count = (valid_survivor_pairs & 1) + (lane_incoming_len & 1);
+            if (padding_count)
+                atomicSub(smem.reconstruct_bucket_counter[0] + (distort<uint16_t>(PLACEHOLDER) >> 8), padding_count);
             __syncthreads();
 
             auto [pivot_value_x2_bits, out_prefix, eq_quota, cnt_nan] = 
-                compute_pivot_and_quota<USE_CLUSTER_ADDRESSING>(topk, values, num_my_units, warp_idx, lane_idx, smem);
+                compute_pivot_and_quota<USE_CLUSTER_ADDRESSING>(topk, values, num_my_units, warp_idx,
+                                                               lane_idx, smem, padding_count);
             // Every NaN that the main loop collected is part of the buffer this census just walked (the hit
             // test is `.gtu`, so NaN always becomes an incomer).
             have_nan |= cnt_nan != 0;
@@ -1454,10 +1406,9 @@ public:
                 uint64_t local_selected[2 * NUM_UINT32_RECONSTRUCT_PER_THREAD];
                 uint32_t local_count = 0;
                 uint32_t local_eq_quota = eq_quota;
-                auto select_pair = [&](uint32_t m, const uint32_t pair_words[4]) {
+                auto select_pair = [&](uint32_t m, const uint32_t pair_words[4], bool valid_second) {
                     // Determine if this pair is selected (GT or EQ with quota)
                     uint32_t raw = bf16x2_to_u32(values[m]);
-                    uint32_t distorted_raw; distort_x2<uint16_t>((uint16_t*)&distorted_raw, (const uint16_t*)&raw);
                     // pair0: {pair_words[0]=idx0, pair_words[1]=val0}, pair1: {pair_words[2]=idx1, pair_words[3]=val1}
                     // For each of the two packed bf16 values, check gt/eq against pivot
                     uint16_t v0 = (uint16_t)(raw & 0xFFFF);
@@ -1471,7 +1422,7 @@ public:
                     bool gt1 = dv1 > dpiv, eq1 = dv1 == dpiv;
                     bool sel0 = gt0 || (eq0 && local_eq_quota > 0);
                     if (sel0 && eq0) local_eq_quota--;
-                    bool sel1 = gt1 || (eq1 && local_eq_quota > 0);
+                    bool sel1 = valid_second && (gt1 || (eq1 && local_eq_quota > 0));
                     if (sel1 && eq1) local_eq_quota--;
                     sel0 ? (local_selected[local_count++] = ((uint64_t)pair_words[1] << 32) | pair_words[0]) : 0;
                     sel1 ? (local_selected[local_count++] = ((uint64_t)pair_words[3] << 32) | pair_words[2]) : 0;
@@ -1481,7 +1432,7 @@ public:
                     if (m < survivor_units) {
                         uint32_t pair_words[4];
                         load_survivor_words(m, pair_words);
-                        select_pair(m, pair_words);
+                        select_pair(m, pair_words, 2 * m + 1 < valid_survivor_pairs);
                     }
                 }
                 if constexpr (MAX_TOPK == 4096) {
@@ -1489,7 +1440,7 @@ public:
                     for (uint32_t slot = 0; slot < incoming_units; ++slot) {
                         uint32_t pair_words[4];
                         load_incoming_words(slot, pair_words);
-                        select_pair(survivor_units + slot, pair_words);
+                        select_pair(survivor_units + slot, pair_words, 2 * slot + 1 < lane_incoming_len);
                     }
                 } else {
                     CUTE_UNROLL
@@ -1497,7 +1448,7 @@ public:
                         if (slot < incoming_units) {
                             uint32_t pair_words[4];
                             load_incoming_words(slot, pair_words);
-                            select_pair(survivor_units + slot, pair_words);
+                            select_pair(survivor_units + slot, pair_words, 2 * slot + 1 < lane_incoming_len);
                         }
                     }
                 }
@@ -1505,20 +1456,18 @@ public:
             }
             __syncthreads();
 
+            const uint16_t published_bits = static_cast<uint16_t>(pivot_value_x2_bits);
+            if ((published_bits & 0x7fffu) <= 0x7f80u)
+                threshold_policy.publish(distort<uint16_t>(published_bits));
             return pivot_value_x2_bits;
         };
 
         if constexpr (USE_REGISTER_MAIN_SCAN) {
             if (num_local_elems_padded != 0) {
-                threshold_x2_bits = reconstruct(0);
+                threshold_x2_bits = reconstruct();
                 register_seed_pending = false;
             }
         }
-
-        // Reconstruct only when the incoming buffer reaches its normal threshold.
-        // This keeps the existing selection rule while reducing histogram, LDS, and
-        // barrier work on long rows; short rows already follow this same path.
-        uint32_t reconstruct_trigger = RECONSTRUCT_THRESHOLD;
 
         using RoundBits = unsigned __int128;
         static_assert(sizeof(ValueT) == 2);
@@ -1553,7 +1502,7 @@ public:
                 "v_and_b32_e32 %0, 0xffff, %0\n\t"
                 : "=&v"(distorted_threshold)
                 : "v"(threshold_x2_bits));
-            return distorted_threshold;
+            return threshold_policy.filter(distorted_threshold);
         };
 
         auto process_round = [&](uint32_t round_idx, bool is_warp_active, uint32_t direct_elem_base, const RoundBits& round_bits, uint32_t distorted_threshold){
@@ -1679,9 +1628,8 @@ public:
                 uint32_t local_overflow_flag = lane_idx <NUM_WARPS ? smem.pool_overflow_flags[lane_idx] : 0u;
                 uint32_t incoming_overflow = __ballot(local_overflow_flag  != 0u) != 0u;
                 if (incoming_overflow != 0) {
-                    threshold_x2_bits = reconstruct(num_incomers);
+                    threshold_x2_bits = reconstruct();
                     num_incomers = 0;
-                    wave_incoming_len = 0;
                     lane_incoming_len = 0;
                 }
             }
@@ -1714,7 +1662,6 @@ public:
                     }
                 }
             }
-            wave_incoming_len += warp_total_hits;
             lane_incoming_len += num_new_incomers;
 
             num_incomers += num_total_hits_in_this_round;
@@ -1736,15 +1683,10 @@ public:
             uint32_t local_pool_full_flag = lane_idx < NUM_WARPS ? smem.pool_full_flags[lane_idx] : 0u;
             uint32_t wave_pool_full = __ballot(local_pool_full_flag != 0u) != 0u;
 
-            // On long rows the init window is a tiny fraction of the row, so its pivot stays far above the
-            // row's true one and the append rate (hence the store path) stays high for the whole scan:
-            // reconstruct early to tighten the pivot. Short rows would pay more for the reconstruct than
-            // the extra appends cost, so they keep the plain threshold.
-            if ((num_incomers >= reconstruct_trigger || wave_pool_full != 0) &&
+            if ((num_incomers >= RECONSTRUCT_THRESHOLD || wave_pool_full != 0) &&
                 round_idx + 1 < num_main_rounds) {
-                threshold_x2_bits = reconstruct(num_incomers);
+                threshold_x2_bits = reconstruct();
                 num_incomers = 0;
-                wave_incoming_len = 0;
                 lane_incoming_len = 0;
             }
         };
@@ -1914,8 +1856,7 @@ public:
         }
 
         if (num_incomers > 0) {
-            reconstruct(num_incomers);
-            num_incomers = 0;
+            reconstruct();
         }
 
         return num_survivors;
