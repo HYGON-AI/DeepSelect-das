@@ -256,7 +256,24 @@ void topk(
                 (!output_idx_offset || output_idx_offset->device() == input.device()), "all tensors must share one HCU");
     TORCH_CHECK(batch_size <= 1 || output_index.stride(0) >= topk, "overlapping output index rows");
     if (batch_size == 0) return;
-    if (vocab_size <= topk_select_hcu::adaptive_max_width) {
+    static const int radix11_mode = [] {
+        const char* v = std::getenv("DEEP_SELECT_RADIX11");
+        if (!v || !v[0]) return 2;
+        return std::atoi(v);
+    }();
+    static const int stream_mode = [] {
+        const char* v = std::getenv("DEEP_SELECT_STREAMING");
+        if (!v || !v[0]) return 2; // 0: off, 1: force small-batch streaming, 2: auto (radix11 <= 2M)
+        return std::atoi(v);
+    }();
+    const bool small_batch_stream =
+        (return_value || sorted_value) && batch_size <= 16 &&
+        vocab_size >= std::max<int64_t>(65536, 32 * topk);
+    const bool force_adaptive =
+        (radix11_mode == 0 || radix11_mode == 1) ||
+        (stream_mode != 1) ||
+        !small_batch_stream;
+    if (vocab_size <= topk_select_hcu::adaptive_max_width && force_adaptive) {
         topk_select_hcu::run_adaptive_topk(args, value_t == at::kBFloat16, output_index_t == at::kLong);
         const auto error = hipGetLastError();
         TORCH_CHECK(error == hipSuccess, hipGetErrorString(error));
