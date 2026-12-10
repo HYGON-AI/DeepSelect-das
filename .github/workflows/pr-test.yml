@@ -30,13 +30,13 @@ jobs:
         include:
           - dtk: dtk2604
             dtk_version: "2604"
-            torch_version: "2.11"
+            torch_version: "2.11.0"
             triton_version: "3.6.0"
             image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2604/+simple/
           - dtk: dtk2610
             dtk_version: "2610"
-            torch_version: "2.13"
+            torch_version: "2.13.0"
             triton_version: "3.7.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2610/+simple/
@@ -84,7 +84,7 @@ jobs:
           python3 -m pip install --no-cache-dir "triton==${TRITON_VERSION}"
           python3 -c "import torch, triton; assert torch.version.hip, 'HIP-enabled PyTorch is required'; print('torch:', torch.__version__, 'HIP:', torch.version.hip, 'triton:', triton.__version__)"
 
-      - name: Build HCU wheel (gfx936 and gfx938)
+      - name: Build HCU wheel
         shell: bash
         run: bash .github/scripts/build_deepselect.sh
 
@@ -128,12 +128,12 @@ jobs:
         include:
           - dtk: dtk2604
             dtk_version: "2604"
-            torch_version: "2.11"
+            torch_version: "2.11.0"
             image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2604/+simple/
           - dtk: dtk2610
             dtk_version: "2610"
-            torch_version: "2.13"
+            torch_version: "2.13.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2610/+simple/
     env:
@@ -156,13 +156,13 @@ jobs:
         shell: bash
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "${PR_BASE_SHA}" "${PR_HEAD_SHA}"
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           git checkout --detach "${PR_BASE_SHA}"
           git -c user.name=github-actions -c user.email=ci@github \
-            merge --no-ff --no-edit "${PR_HEAD_SHA}"
+            merge --no-ff --no-edit FETCH_HEAD
 
       - name: Configure pip
         shell: bash
