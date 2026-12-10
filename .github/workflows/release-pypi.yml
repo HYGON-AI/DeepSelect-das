@@ -33,13 +33,13 @@ jobs:
         include:
           - dtk: dtk2604
             dtk_version: "2604"
-            torch_version: "2.11"
+            torch_version: "2.11.0"
             triton_version: "3.6.0"
             image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2604/+simple/
           - dtk: dtk2610
             dtk_version: "2610"
-            torch_version: "2.13"
+            torch_version: "2.13.0"
             triton_version: "3.7.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
             dtk_index: nightly/dtk2610/+simple/
@@ -97,7 +97,7 @@ jobs:
           GIT_COMMIT: ${{ github.sha }}
           TORCH_VERSION: ${{ matrix.torch_version }}
         run: |
-          set -euo pipefail
+          set -euo pipefail    
           repair_args=(
             --dtk_version "${DTK_VERSION}"
             --torch_version "${TORCH_VERSION}"
