@@ -1,11 +1,4 @@
-build
-*.so
-*.egg-info/
-__pycache__/
-dist/
-*perf.csv
-/.vscode
-compile_commands.json
-.cache
-/dev
-/.clangd
+NMZ/
+perf/
+profile_out/
+verify/

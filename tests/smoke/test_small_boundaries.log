@@ -1,0 +1,13 @@
+设备： BW1100
+扩展： /home/wangting/code/work/TOPK/DeepsSelect_hy0_bf16/deep_select/__init__.py
+RUN  N=4096, K=1, sorted_index=False, indices=torch.int32, return_value=False, pattern=random
+Traceback (most recent call last):
+  File "/home/wangting/code/work/TOPK/DeepsSelect_hy0_bf16/test_small_correctness.py", line 182, in <module>
+    main()
+  File "/home/wangting/code/work/TOPK/DeepsSelect_hy0_bf16/test_small_correctness.py", line 172, in main
+    run_case(
+  File "/home/wangting/code/work/TOPK/DeepsSelect_hy0_bf16/test_small_correctness.py", line 114, in run_case
+    check(
+  File "/home/wangting/code/work/TOPK/DeepsSelect_hy0_bf16/test_small_correctness.py", line 8, in check
+    raise AssertionError(message)
+AssertionError: 选中的值不是正确的 TopK

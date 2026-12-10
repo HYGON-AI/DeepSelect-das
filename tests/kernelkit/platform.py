@@ -1,29 +1,24 @@
 import enum
 import functools
-import subprocess
-import os
 
 import torch
 
 
 class Platform(enum.Enum):
     CUDA = "CUDA"
-    HCU = "HCU"
-    ASCEND = "ASCEND"
     CPU_ONLY = "CPU_ONLY"
 
 
 @functools.lru_cache(maxsize=1)
 def get_current_platform() -> Platform:
     """
-    Get the current platform via `lspci`
+    Get the current platform through PyTorch's CUDA-compatible runtime.
+
+    PyTorch exposes both NVIDIA CUDA devices and HIP/DTK devices through
+    ``torch.cuda``.  Looking for an NVIDIA-specific PCI description therefore
+    misclassifies a working DCU environment as CPU-only.
     """
-    if os.path.exists("/dev/davinci_manager"):
-        return Platform.ASCEND
-    if torch.version.hip:
-        return Platform.HCU
-    output = subprocess.check_output(["lspci"], text=True)
-    if "3D controller: NVIDIA Corporation Device" in output:
+    if torch.cuda.is_available():
         return Platform.CUDA
     return Platform.CPU_ONLY
 
@@ -68,10 +63,6 @@ def requires_platform(target_platform: Platform | list[Platform]):
 
 def is_on_cuda_platform() -> bool:
     return get_current_platform() == Platform.CUDA
-
-
-def is_on_ascend_platform() -> bool:
-    return get_current_platform() == Platform.ASCEND
 
 
 def is_on_cpu_only_platform() -> bool:

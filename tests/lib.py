@@ -132,7 +132,15 @@ class UintDistributionWithHotspotAndSpecifiedPivot(Distribution):
         result_as_signed = result.view(signed_dtype)
         batch_size, vocab_size = result.shape
 
-        indices_perm = torch.sort(torch.randn(batch_size, vocab_size, dtype=torch.float), dim=-1).indices   # A batched randperm of shape (batch_size, vocab_size)
+        # Generate one permutation and share it between rows.
+        # expand() only creates a view, avoiding a huge
+        # batch_size × vocab_size FP32 matrix and sorting workspace.
+        base_perm = torch.randperm(
+            vocab_size,
+            device=result.device,
+            dtype=torch.int64,
+        )
+        indices_perm = base_perm.unsqueeze(0).expand(batch_size, -1)
 
         acc_freq = 0
         def put_values(freq: int, value: torch.Tensor | int):
@@ -207,20 +215,6 @@ class TestParam:
     check_correctness: bool = True
     num_runs: int = 10
 
-    def can_run_on_and_clamp(self) -> bool:
-        if kk.get_current_platform() in (kk.Platform.CUDA, kk.Platform.HCU):
-            return True
-        elif kk.is_on_ascend_platform():
-            # The Ascend backend supports bf16 (int32 indices, no sorting by value) and fp32
-            # (int32 or int64 indices, all sort modes).
-            if self.dtype == torch.bfloat16:
-                return self.out_idx_dtype == torch.int32 and not self.sorted_value
-            if self.dtype == torch.float:
-                return self.out_idx_dtype in (torch.int32, torch.int64)
-            return False
-        else:
-            raise RuntimeError("Unknown platform")
-
 @dataclasses.dataclass
 class Testcase:
     input: torch.Tensor
@@ -250,36 +244,5 @@ def row_wise_masked_fill_(tensor: torch.Tensor, bound: Optional[torch.Tensor], v
     """
     if bound is None:
         return
-    mask = torch.arange(
-        tensor.shape[1], device=tensor.device, dtype=bound.dtype
-    ).unsqueeze(0) >= bound.unsqueeze(1)
-    tensor.masked_fill_(mask, value)
-
-def safe_gather(tensor: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
-    """
-    `torch.gather(tensor, dim, index)`, working around the torch_npu defect above.
-
-    Only the buggy pattern (NPU + dim=1 on 2-D tensors + >= 2**31 source elements)
-    is row-chunked; everything else is a plain `torch.gather`.
-    """
-    _CHUNK_ROWS = 1024
-    needs_workaround = (
-        tensor.device.type == "npu"
-        and dim == 1
-        and tensor.dim() == 2
-        and index.dim() == 2
-        and tensor.numel() >= 2**31
-    )
-    if not needs_workaround:
-        return torch.gather(tensor, dim, index)
-
-    parts = []
-    for row0 in range(0, tensor.size(0), _CHUNK_ROWS):
-        parts.append(
-            torch.gather(
-                tensor[row0: row0 + _CHUNK_ROWS],
-                dim,
-                index[row0: row0 + _CHUNK_ROWS],
-            )
-        )
-    return torch.cat(parts, dim=0)
+    mask = torch.arange(0, tensor.shape[1]).unsqueeze(0).broadcast_to(tensor.shape) >= bound.unsqueeze(-1).broadcast_to(tensor.shape)
+    tensor[mask] = value
