@@ -126,7 +126,7 @@ else:
         source for source in BF16_NORMAL_GX938_SOURCES
         if _build_max_topk == "4096" or "maxtopk_4096_" not in source
     ]
-HIP_SOURCES = ["csrc/api.cpp", "csrc/cuda_kernels/v3/split_topk.cu"] + _hip_instantiations
+HIP_SOURCES = ["csrc/api.cpp", "csrc/cuda_kernels/v3/split_topk.cu", "csrc/cuda_kernels/v3/bitmap_sort.cu"] + _hip_instantiations
 _subset_define = (
     ["-DDEEP_SELECT_BUILD_MAX_TOPK_1024"] if _build_max_topk == "1024" else
     ["-DDEEP_SELECT_BUILD_ONLY_2048"] if _build_max_topk == "2048" else

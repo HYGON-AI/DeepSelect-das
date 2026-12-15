@@ -78,6 +78,8 @@ DeepSelect allocates aligned output buffers, which may have padding between rows
 
 `end` is a contiguous `torch.int32` device tensor of shape `(batch_size,)` that sets the exclusive upper bound for each row. Each bound must be between `0` and `vocab_size`, inclusive. Rows with fewer than `topk` valid elements are padded with `value_oob_fill_value` (default `-inf`) and `idx_oob_fill_value` (default `2147483647`).
 
+For full-length rows, omit `end` or pass `end=None`. An `end` tensor whose entries all equal `vocab_size` describes the same valid range, but providing any `end` tensor disables the current optimized short-row and split paths. These paths also depend on the input dimensions and configuration. For variable-length rows, pass the actual per-row bounds as shown below. Benchmark reports should distinguish calls with `end=None` from calls with an `end` tensor.
+
 ```python
 batch_size, vocab_size, topk = 2, 131072, 1024
 scores = torch.randn(batch_size, vocab_size, dtype=torch.bfloat16, device="cuda")

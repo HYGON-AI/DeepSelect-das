@@ -30,6 +30,9 @@ constexpr uint32_t THREADS = 256;
 constexpr uint32_t TOPK = 512;
 constexpr uint32_t CANDIDATE_MAX_PARTS = 12;
 
+void launch_bitmap_indices(const TopkSelectArgs& args, bool index64,
+                           uint32_t* global, const uint64_t* selected_pairs);
+
 static void check_hip(hipError_t status, const char* operation);
 
 static bool uses_gds(Mode mode) {
@@ -531,6 +534,10 @@ bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64) {
     if (args.topk == 1 && (args.vocab_size <= DENSE_ROW_LIMIT ||
                           (args.vocab_size <= 65536 && args.batch_size > 16))) {
         select_top1<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64, 1, nullptr);
+    } else if (args.vocab_size >= 15360 && args.vocab_size <= DENSE_ROW_LIMIT &&
+               args.batch_size > 64 && args.batch_size <= 72 &&
+               args.topk > 32 && args.topk <= 128 && args.sorted_index) {
+        dense_short_row<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
     } else if (args.vocab_size <= DENSE_ROW_LIMIT && args.topk > 32 && args.topk <= 128 &&
                (args.sorted_index || (args.topk == 64 && args.batch_size > 128)) &&
                args.batch_size > 64 && args.batch_size <= 512) {
@@ -1074,8 +1081,12 @@ static void launch(const TopkSelectArgs& args, const Options& options, bool inde
                            parameters, sizeof(Memory), args.stream);
     }
     if (args.sorted_index) {
-        sort_selected_indices<MAX_TOPK><<<args.batch_size, THREADS, 0, args.stream>>>(
-            args, index64, global, selected_pairs);
+        if (args.topk > 1024 && args.vocab_size <= 262144) {
+            launch_bitmap_indices(args, index64, global, selected_pairs);
+        } else {
+            sort_selected_indices<MAX_TOPK><<<args.batch_size, THREADS, 0, args.stream>>>(
+                args, index64, global, selected_pairs);
+        }
         check_hip(hipGetLastError(), "sort split indices");
     }
 }
