@@ -1,4 +1,4 @@
-// [GX938-PORT] wave64 instantiation for gx938 (Hygon DCU).
+// [GX938-PORT] wave64 instantiation for gx938 (Hygon HCU).
 // Config: MAX_TOPK=1024, NUM_THREADS=256, occ=6, b=2048,
 //         reconstruct_threshold=1024, tma_buffer_depth=2, elements_per_segment=512, cluster_size=1
 // b is wave64-forced: NUM_THREADS×8=2048 (register main-scan path requires 256t/4 waves).

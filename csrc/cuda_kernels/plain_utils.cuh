@@ -1,7 +1,7 @@
 // =============================================================
 // plain_utils.cuh  —  HIP replacements for kerutils / cutlass helpers
 // [NEW FILE: csrc/cuda_kernels/plain_utils.cuh]
-// Created for gx938 (Hygon DCU) port of DeepSelect bf16.
+// Created for gx938 (Hygon HCU) port of DeepSelect bf16.
 // Replaces: kerutils/kerutils.cuh, kerutils/host/host.h,
 //           kerutils/supplemental/torch_tensors.h,
 //           cute::cast_smem_ptr_to_uint, cute::elect_one_sync,
@@ -20,7 +20,7 @@
 // nv_bfloat16 / nv_bfloat162 are CUDA-only names; define aliases so the
 // rest of the codebase compiles unchanged.
 //
-// [GX938-PORT] DTK (Hygon DCU Toolkit) facts, verified against the installed headers:
+// [GX938-PORT] DTK (Hygon HCU Toolkit) facts, verified against the installed headers:
 //   - Scalar type is `hip_bfloat16`  (amd_hip_bfloat16.h:61)
 //     hip/hip_bfloat16.h includes ONLY this header, so it does not give you the pair type.
 //   - Pair type is `__hip_bfloat162` (amd_hip_bf16.h:456), declared

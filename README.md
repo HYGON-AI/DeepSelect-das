@@ -1,6 +1,6 @@
 # DeepSelect
 
-DeepSelect is a HIP implementation of BF16 TopK for `gfx938`, based on the DeepSeek DeepSelect kernel used for sparse attention indexing. This port uses wave64 and keeps candidates in registers during segmented scans of long rows.
+DeepSelect is a HIP implementation of BF16 TopK for `gfx938`, based on the DeepSeek DeepSelect kernel used for sparse attention indexing. This port uses wave64, keeps candidates in registers during segmented scans of long rows, and automatically selects streaming kernels for supported short-row cases.
 
 ## Supported Cases
 
@@ -36,10 +36,12 @@ export ROCM_HOME="$DTK_PATH"
 export PATH="$DTK_PATH/llvm/bin:$PATH"
 
 DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP \
-  python3 setup.py build_ext --inplace --build-temp build/dcu
+  python3 setup.py build_ext --inplace --build-temp build/hcu
 ```
 
 For a smaller development build, set `DEEP_SELECT_BUILD_MAX_TOPK=2048` to compile only the 2048 tier for the ordinary scan path. Calls that reach this path with `topk <= 2048` use that tier. Use a separate `--build-temp` directory when switching configurations.
+
+After updating the sources, rebuild the extension with a fresh `--build-temp` directory before starting a new Python process. This avoids reusing stale objects after changes to shared kernel headers. The streaming kernels are included in the HIP build and require no additional dependencies or API changes.
 
 ## Usage
 
@@ -74,9 +76,25 @@ values, indices = deep_select.topk(
 
 DeepSelect allocates aligned output buffers, which may have padding between rows. Pass `output_idx` to use your own buffer with the same shape, dtype, and alignment requirements. The full signature is in the [Python interface](deep_select/interface.py).
 
+### Path selection
+
+`DEEP_SELECT_SHORT_ROW_POLICY=auto` is the default. It selects streaming for supported combinations of input dimensions and options, while retaining the existing short-row and ordinary scan paths for other cases. Streaming does not require partitioning to be enabled, and callers do not need to select a kernel explicitly.
+
+Streaming requires full-length rows (`begin=None` and `end=None`), `sorted=False`, and supported input dimensions and alignment. Passing an `end` tensor, including one containing only full-length bounds, falls back to the existing variable-length scan. The alignment requirements described above still apply.
+
+For diagnostics, set the policy before running your program:
+
+```bash
+export DEEP_SELECT_SHORT_ROW_POLICY=legacy
+```
+
+`legacy` disables streaming and uses the previous dispatch rules. `streaming` requests streaming wherever its eligibility checks pass; it does not bypass those checks and is not recommended as a performance setting for all shapes. Leave the policy unset or use `auto` for normal operation. The policy does not change the API, BF16 input dtype, index dtype, or index-ordering semantics.
+
 ### Variable-length rows
 
 `end` is a contiguous `torch.int32` device tensor of shape `(batch_size,)` that sets the exclusive upper bound for each row. Each bound must be between `0` and `vocab_size`, inclusive. Rows with fewer than `topk` valid elements are padded with `value_oob_fill_value` (default `-inf`) and `idx_oob_fill_value` (default `2147483647`).
+
+For full-length rows, omit `end` or pass `end=None`. An `end` tensor whose entries all equal `vocab_size` describes the same valid range, but providing any `end` tensor disables the current optimized short-row and split paths. These paths also depend on the input dimensions and configuration. For variable-length rows, pass the actual per-row bounds as shown below. Benchmark reports should distinguish calls with `end=None` from calls with an `end` tensor.
 
 ```python
 batch_size, vocab_size, topk = 2, 131072, 1024

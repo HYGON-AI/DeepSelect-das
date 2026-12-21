@@ -109,9 +109,10 @@ __device__ __forceinline__ uint32_t small_compact(SmallScanStorage<THREAD_COUNT>
         greater += valid && keys[slot] > pivot;
         equal += valid && keys[slot] == pivot;
     }
-    const uint32_t equal_prefix = small_prefix<THREAD_COUNT>(equal, storage.scratch);
+    const uint32_t prefix = small_prefix<THREAD_COUNT>((greater << 16) | equal, storage.scratch);
+    const uint32_t equal_prefix = prefix & 65535;
     uint32_t available = equal_prefix < quota ? min(equal, quota - equal_prefix) : 0;
-    uint32_t output = small_prefix<THREAD_COUNT>(greater + available, storage.scratch);
+    uint32_t output = (prefix >> 16) + min(equal_prefix, quota);
     #pragma unroll
     for (uint32_t slot = 0; slot < ITEMS; ++slot) {
         if (threadIdx.x + slot * THREAD_COUNT < count) {

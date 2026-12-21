@@ -61,7 +61,7 @@ __forceinline__ __device__ void inline_utcl2_warmup_dword(DataType buffer_resour
 // Build a raw-buffer descriptor (128-bit SGPR resource) from a GMEM pointer,
 // for use with buffer_load_dwordx4 ... lds (as opposed to matrix_load_*, which
 // uses a different dword2/dword3 layout). dword0-1 = masked 48-bit base VA
-// (VA_LIMIT_BITS matches this DCU's address-register convention, see
+// (VA_LIMIT_BITS matches this HCU's address-register convention, see
 // gemm_fp8/gemm.cpp), dword2 = num_records (0xFFFFFFFE = unbounded, no OOB
 // clamp), dword3 = config (0x00020000).
 __forceinline__ __device__ vec4_uint make_gmem_buffer_resource(const void *base_ptr) {

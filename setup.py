@@ -126,7 +126,7 @@ else:
         source for source in BF16_NORMAL_GX938_SOURCES
         if _build_max_topk == "4096" or "maxtopk_4096_" not in source
     ]
-HIP_SOURCES = ["csrc/api.cpp", "csrc/cuda_kernels/v3/split_topk.cu"] + _hip_instantiations
+HIP_SOURCES = ["csrc/api.cpp", "csrc/cuda_kernels/v3/split_topk.cu", "csrc/cuda_kernels/v3/bitmap_sort.cu", "csrc/cuda_kernels/v3/small_ordered_merge.cu", "csrc/cuda_kernels/v3/large_index_sort.cu", "csrc/cuda_kernels/v3/large_value_sort.cu", "csrc/cuda_kernels/v3/fused_output_sort.cu", "csrc/cuda_kernels/v3/streaming_topk.cu"] + _hip_instantiations
 _subset_define = (
     ["-DDEEP_SELECT_BUILD_MAX_TOPK_1024"] if _build_max_topk == "1024" else
     ["-DDEEP_SELECT_BUILD_ONLY_2048"] if _build_max_topk == "2048" else
@@ -221,13 +221,13 @@ def build_on_cuda_platform():
 
 
 # ============================================================
-# HIP build  [GX938-PORT] — new function for Hygon DCU gx938
+# HIP build  [GX938-PORT] — new function for Hygon HCU gx938
 # ============================================================
 
 def build_on_hip_platform():
     """
     Build using PyTorch ROCm / HIP extension.
-    Target: Hygon DCU gx938 (gfx938).
+    Target: Hygon HCU gx938 (gfx938).
 
     [GX938-PORT] Key differences from CUDA build:
       - Uses CUDAExtension (HIPExtension was removed in PyTorch 2.x ROCm builds;
@@ -286,7 +286,7 @@ def build_on_hip_platform():
     )
 
     # [GX938-PORT] Toolchain root detection.
-    # This machine runs DTK (Hygon DCU Toolkit), whose root is /opt/dtk — NOT /opt/rocm.
+    # This machine runs DTK (Hygon HCU Toolkit), whose root is /opt/dtk — NOT /opt/rocm.
     # CUDA_HOME is None on ROCm-enabled PyTorch when the ROCm env vars are not exported,
     # so the previous fallback to a hard-coded "/opt/rocm" pointed at a non-existent path.
     # Probe in order: PyTorch's CUDA_HOME → explicit env vars → /opt/dtk → /opt/rocm.

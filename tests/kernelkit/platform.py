@@ -16,7 +16,7 @@ def get_current_platform() -> Platform:
 
     PyTorch exposes both NVIDIA CUDA devices and HIP/DTK devices through
     ``torch.cuda``.  Looking for an NVIDIA-specific PCI description therefore
-    misclassifies a working DCU environment as CPU-only.
+    misclassifies a working HCU environment as CPU-only.
     """
     if torch.cuda.is_available():
         return Platform.CUDA
