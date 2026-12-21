@@ -2,3 +2,16 @@ NMZ/
 perf/
 profile_out/
 verify/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.RES
+*.log
+csrc/api_hip.cpp
+csrc/structs_hip.h
+csrc/hip_kernels/
+docs/git/

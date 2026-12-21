@@ -29,5 +29,8 @@ size_t workspace_bytes(const TopkSelectArgs& args, const Options& options);
 void run(const TopkSelectArgs& args, const Options& options,
          bool index64, void* workspace);
 bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64);
+enum class ShortRowPath { None, Top1, CachedDense, Small, Dense };
+ShortRowPath select_short_row(const TopkSelectArgs& args);
+void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path);
 
 }

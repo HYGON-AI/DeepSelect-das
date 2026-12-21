@@ -1,4 +1,4 @@
-# DCU BF16 TopK 调试记录（2026-09-30）
+# HCU BF16 TopK 调试记录（2026-09-30）
 
 ## 产物与构建
 
@@ -40,7 +40,7 @@
 
 ## `-O1` 性能基线（BW1100）
 
-用 `benchmark_dcu_bf16.py --runs 50 --warmup 20` 测量，输入为 BF16，`sorted=False`、`sorted_index=False`、`indices_type=int32`、`return_value=False`；计时只包含算子调用与其输出分配，单位为每次调用的 event median。`torch.topk` 作为同输入对照。
+用 BF16 性能基准脚本的 `--runs 50 --warmup 20` 配置测量，输入为 BF16，`sorted=False`、`sorted_index=False`、`indices_type=int32`、`return_value=False`；计时只包含算子调用与其输出分配，单位为每次调用的 event median。`torch.topk` 作为同输入对照。
 
 | batch | N | K | DeepSelect (us) | torch.topk (us) | torch / DeepSelect |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -72,7 +72,7 @@
 | 16 | 129280 | 2048 | 451.52 | 240.72 | 0.53x |
 | 16 | 204800 | 2048 | 577.68 | 266.40 | 0.46x |
 
-性能测量使用 `benchmark_dcu_bf16.py --runs 50 --warmup 20 --topks 2048`，BF16、`sorted=False`、`sorted_index=False`、int32 索引、`return_value=False`；数值为 event median。日志：`/tmp/deepselect_2048_perf.log`。
+性能测量使用 BF16 性能基准脚本的 `--runs 50 --warmup 20 --topks 2048` 配置，BF16、`sorted=False`、`sorted_index=False`、int32 索引、`return_value=False`；数值为 event median。日志：`/tmp/deepselect_2048_perf.log`。
 
 作为对照，临时恢复旧扩展（2048 走 4096 档）运行完全相同的基准后已恢复新扩展：`batch/N = 1/129280, 1/204800, 16/129280, 16/204800` 分别为 `497.28, 583.04, 481.28, 603.44 us`。对应新档为 `468.08, 572.72, 451.52, 577.68 us`，改善 `5.9%, 1.8%, 6.2%, 4.3%`。旧路径日志：`/tmp/deepselect_4096path_2048_perf.log`。
 

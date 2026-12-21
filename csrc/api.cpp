@@ -14,6 +14,8 @@
 #include "cuda_kernels/config.h"
 #include "cuda_kernels/v3/topk_select.h"
 #include "cuda_kernels/v3/split_topk.h"
+#include "cuda_kernels/v3/streaming_topk.h"
+#include "cuda_kernels/v3/topk_dispatch.h"
 // [GX938-PORT] fp32 and cluster variants removed from this bf16-only port.
 // #include "cuda_kernels/v3_fp32/topk_select.h"      // ORIGINAL — fp32 variant deleted
 // #include "cuda_kernels/v3_cluster/topk_select.h"   // ORIGINAL — cluster variant deleted
@@ -208,14 +210,19 @@ void topk(
                     "vocab_size must be < 2^23 for bfloat16 input");
         TORCH_CHECK(topk <= 4096, "topk must be <= 4096");
 
-        if ((output_index_t == at::kInt || output_index_t == at::kLong)
-            && topk_select_bf16_split::try_run_dense_short_row(args, output_index_t == at::kLong))
+        TORCH_CHECK(output_index_t == at::kInt || output_index_t == at::kLong,
+                    "TopK output indices must be int32 or int64");
+        const auto decision = topk_select_bf16_dispatch::select(args, num_sm);
+        if (decision.path == topk_select_bf16_dispatch::Path::Streaming) {
+            topk_select_bf16_streaming::run(args, output_index_t == at::kLong, num_sm);
             return;
-
-        const auto split_options = topk_select_bf16_split::options_from_environment(args);
-        if (topk_select_bf16_split::eligible(args, split_options)) {
-            TORCH_CHECK(output_index_t == at::kInt || output_index_t == at::kLong,
-                        "split TopK output indices must be int32 or int64");
+        }
+        if (decision.path == topk_select_bf16_dispatch::Path::ShortRow) {
+            topk_select_bf16_split::run_short_row(args, output_index_t == at::kLong, decision.short_row);
+            return;
+        }
+        if (decision.path == topk_select_bf16_dispatch::Path::Split) {
+            const auto& split_options = decision.split;
             const size_t bytes = topk_select_bf16_split::workspace_bytes(args, split_options);
             auto split_workspace = torch::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
             topk_select_bf16_split::run(args, split_options, output_index_t == at::kLong,

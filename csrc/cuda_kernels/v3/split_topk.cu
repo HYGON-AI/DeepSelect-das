@@ -30,6 +30,20 @@ constexpr uint32_t THREADS = 256;
 constexpr uint32_t TOPK = 512;
 constexpr uint32_t CANDIDATE_MAX_PARTS = 12;
 
+void launch_bitmap_indices(const TopkSelectArgs& args, bool index64,
+                           uint32_t* global, const uint64_t* selected_pairs);
+
+void launch_small_ordered_merge(const TopkSelectArgs& args, uint32_t parts, bool index64,
+                                uint32_t* global, const uint64_t* candidates);
+
+void launch_large_index_sort(const TopkSelectArgs& args, bool index64,
+                              uint32_t* global, const uint64_t* selected_pairs);
+
+void launch_large_value_sort(const TopkSelectArgs& args, bool index64,
+                              uint32_t* global, const uint64_t* selected_pairs);
+
+void launch_fused_output_sort(const TopkSelectArgs& args, bool index64, uint32_t* global);
+
 static void check_hip(hipError_t status, const char* operation);
 
 static bool uses_gds(Mode mode) {
@@ -399,11 +413,11 @@ __device__ __forceinline__ void select_histogram_bin(Storage& storage, uint32_t 
     __syncthreads();
 }
 
-template<bool CACHE>
+template<bool CACHE, uint32_t CACHE_SIZE = DENSE_ROW_LIMIT>
 __device__ __forceinline__ bool dense_partition(const TopkSelectArgs& args, bool index64,
                                                 uint32_t row, uint32_t begin, uint32_t end,
                                                 uint64_t* partials) {
-    __shared__ DenseRowStorage<CACHE ? DENSE_ROW_LIMIT : 1> storage;
+    __shared__ DenseRowStorage<CACHE ? CACHE_SIZE : 1> storage;
     const uint32_t rank = threadIdx.x;
     const uint32_t length = end - begin;
     const auto* input = static_cast<const uint16_t*>(args.input) + row * args.stride_input_batch + begin;
@@ -485,6 +499,30 @@ __global__ void dense_short_row(TopkSelectArgs args, bool index64) {
         write_nan(args, index64, blockIdx.x);
 }
 
+template<uint32_t CACHE_SIZE>
+__global__ void cached_short_row(TopkSelectArgs args, bool index64) {
+    if (dense_partition<true, CACHE_SIZE>(args, index64, blockIdx.x, 0, args.vocab_size, nullptr))
+        write_nan(args, index64, blockIdx.x);
+}
+
+static void launch_cached_short_row(const TopkSelectArgs& args, bool index64) {
+    bool compact_cache = false;
+    if (args.vocab_size <= 8192) {
+        int device = 0;
+        int multiprocessors = 0;
+        check_hip(hipGetDevice(&device), "query dense cache device");
+        check_hip(hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, device),
+                  "query dense cache multiprocessors");
+        compact_cache = args.batch_size > uint32_t(multiprocessors);
+    }
+    if (compact_cache && args.vocab_size <= 4096)
+        cached_short_row<4096><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+    else if (compact_cache)
+        cached_short_row<8192><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+    else
+        dense_short_row<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+}
+
 __global__ void small_row(TopkSelectArgs args, bool index64) {
     __shared__ SmallScanStorage<128> storage;
     const uint32_t row = blockIdx.x;
@@ -522,32 +560,64 @@ __global__ void small_parts(TopkSelectArgs args, uint32_t parts, uint32_t* globa
         candidates[uint64_t(blockIdx.x) * args.topk + threadIdx.x] = storage.pairs[threadIdx.x];
 }
 
-bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64) {
+ShortRowPath select_short_row(const TopkSelectArgs& args) {
     if (!args.batch_size || args.vocab_size <= args.topk || args.begin_ptr || args.end_ptr || args.sorted_value)
-        return false;
+        return ShortRowPath::None;
     const char* enable = std::getenv("DEEP_SELECT_DENSE_SHORT_ROWS");
     if (enable && std::strcmp(enable, "0") == 0)
-        return false;
-    if (args.topk == 1 && (args.vocab_size <= DENSE_ROW_LIMIT ||
-                          (args.vocab_size <= 65536 && args.batch_size > 16))) {
-        select_top1<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64, 1, nullptr);
+        return ShortRowPath::None;
+    if (args.topk == 1 &&
+        (args.vocab_size <= DENSE_ROW_LIMIT ||
+         (args.batch_size > 16 &&
+          (args.vocab_size <= 65536 || (reinterpret_cast<uintptr_t>(args.input) & 15u) == 0)))) {
+        return ShortRowPath::Top1;
+    } else if (args.vocab_size >= 15360 && args.vocab_size <= DENSE_ROW_LIMIT &&
+               args.batch_size > 64 && args.batch_size <= 72 &&
+               args.topk > 32 && args.topk <= 128 && args.sorted_index) {
+        return ShortRowPath::CachedDense;
     } else if (args.vocab_size <= DENSE_ROW_LIMIT && args.topk > 32 && args.topk <= 128 &&
                (args.sorted_index || (args.topk == 64 && args.batch_size > 128)) &&
                args.batch_size > 64 && args.batch_size <= 512) {
-        small_row<<<args.batch_size, 128, 0, args.stream>>>(args, index64);
+        return ShortRowPath::Small;
     } else if (args.vocab_size <= DENSE_ROW_LIMIT &&
                ((args.batch_size <= 64 && (args.sorted_index || args.topk >= 64 ||
                                           (args.topk >= 32 && args.batch_size > 32))) ||
                 args.topk > 2048 ||
                 (args.topk > 1024 && (args.sorted_index || args.batch_size <= 256)) ||
                 (args.topk >= 512 && args.batch_size <= (args.sorted_index ? 128u : 64u)))) {
-        dense_short_row<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+        return ShortRowPath::CachedDense;
     } else if (args.vocab_size <= 65536 && args.topk > 2048 && args.batch_size <= 64) {
-        dense_short_row<false><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+        return ShortRowPath::Dense;
     } else {
-        return false;
+        return ShortRowPath::None;
+    }
+}
+
+void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path) {
+    switch (path) {
+        case ShortRowPath::Top1:
+            select_top1<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64, 1, nullptr);
+            break;
+        case ShortRowPath::CachedDense:
+            launch_cached_short_row(args, index64);
+            break;
+        case ShortRowPath::Small:
+            small_row<<<args.batch_size, 128, 0, args.stream>>>(args, index64);
+            break;
+        case ShortRowPath::Dense:
+            dense_short_row<false><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+            break;
+        case ShortRowPath::None:
+            return;
     }
     check_hip(hipGetLastError(), "launch dense short row");
+}
+
+bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64) {
+    const auto path = select_short_row(args);
+    if (path == ShortRowPath::None)
+        return false;
+    run_short_row(args, index64, path);
     return true;
 }
 
@@ -589,6 +659,35 @@ __device__ __forceinline__ void scan_part(const TopkSelectArgs& args, uint32_t p
         const uint64_t pair = survivors.get(slot);
         survivors.set(slot, (pair & 0xffffffff00000000ull) |
                            (static_cast<uint32_t>(pair) + begin));
+    }
+}
+
+__global__ __launch_bounds__(THREADS, 2)
+void finalize_single_partition(const TopkSelectArgs args, bool index64, uint32_t* global,
+                               uint64_t* selected_pairs) {
+    using Types = ScanTypes<4096>;
+    extern __shared__ __align__(1024) char shared_buffer[];
+    auto& memory = *reinterpret_cast<Types::Memory*>(shared_buffer);
+    const uint32_t row = blockIdx.x;
+    Communication<false> communication{global, row};
+    Types::Survivors survivors;
+    bool have_nan = false;
+    scan_part<false, false, 4096>(args, 1, memory, survivors, communication, have_nan);
+    if (threadIdx.x == 0)
+        communication.store(NAN_FOUND, uint32_t(have_nan));
+    if (have_nan) {
+        write_nan(args, index64, row);
+        return;
+    }
+    #pragma unroll
+    for (uint32_t slot = 0; slot < Types::Scanner::SURV_PER_THREAD; ++slot) {
+        const uint32_t position = threadIdx.x * Types::Scanner::SURV_PER_THREAD + slot;
+        if (position < args.topk) {
+            if (selected_pairs)
+                selected_pairs[uint64_t(row) * args.topk + position] = survivors.get(slot);
+            else
+                write_result(args, index64, row, position, survivors.get(slot));
+        }
     }
 }
 
@@ -778,9 +877,13 @@ static void launch_fused(const TopkSelectArgs& args, const Options& options, boo
         small_parts<<<args.batch_size * options.parts, THREADS, 0, args.stream>>>(
             args, options.parts, global, candidates);
         check_hip(hipGetLastError(), "scan small capacity partitions");
-        scan_and_reduce<512, false, true><<<args.batch_size, THREADS,
-                                          sizeof(FusedReductionStorage<512>), args.stream>>>(
-            args, options.parts, index64, global, candidates);
+        if (args.sorted_index) {
+            launch_small_ordered_merge(args, options.parts, index64, global, candidates);
+        } else {
+            scan_and_reduce<512, false, true><<<args.batch_size, THREADS,
+                                              sizeof(FusedReductionStorage<512>), args.stream>>>(
+                args, options.parts, index64, global, candidates);
+        }
         check_hip(hipGetLastError(), "reduce small capacity partitions");
         return;
     }
@@ -795,9 +898,18 @@ static void launch_fused(const TopkSelectArgs& args, const Options& options, boo
                                          sizeof(FusedReductionStorage<MAX_TOPK>), args.stream>>>(
             args, options.parts, index64, global, candidates);
     } else {
+        const bool separate_ordering = args.sorted_index && args.topk > 256;
+        TopkSelectArgs selection_args = args;
+        if (separate_ordering) {
+            selection_args.sorted_index = false;
+            selection_args.return_value = false;
+        }
         scan_and_reduce<MAX_TOPK, false><<<args.batch_size * options.parts, THREADS,
             std::max(sizeof(typename ScanTypes<MAX_TOPK>::Memory), sizeof(FusedReductionStorage<MAX_TOPK>)),
-            args.stream>>>(args, options.parts, index64, global, candidates);
+            args.stream>>>(selection_args, options.parts, index64, global, candidates);
+        check_hip(hipGetLastError(), "launch fused selection");
+        if (separate_ordering)
+            launch_fused_output_sort(args, index64, global);
     }
     check_hip(hipGetLastError(), "launch fused reduction");
 }
@@ -1074,8 +1186,16 @@ static void launch(const TopkSelectArgs& args, const Options& options, bool inde
                            parameters, sizeof(Memory), args.stream);
     }
     if (args.sorted_index) {
-        sort_selected_indices<MAX_TOPK><<<args.batch_size, THREADS, 0, args.stream>>>(
-            args, index64, global, selected_pairs);
+        if (args.topk > 1024 && args.vocab_size <= 262144) {
+            launch_bitmap_indices(args, index64, global, selected_pairs);
+        } else if (args.topk > 1024 && args.vocab_size > 262144 && !args.return_value) {
+            launch_large_index_sort(args, index64, global, selected_pairs);
+        } else if (args.topk > 1024 && args.vocab_size > 262144 && args.return_value) {
+            launch_large_value_sort(args, index64, global, selected_pairs);
+        } else {
+            sort_selected_indices<MAX_TOPK><<<args.batch_size, THREADS, 0, args.stream>>>(
+                args, index64, global, selected_pairs);
+        }
         check_hip(hipGetLastError(), "sort split indices");
     }
 }
@@ -1094,6 +1214,21 @@ static void launch_global_histogram(const TopkSelectArgs& args, const Options& o
 }
 
 void run(const TopkSelectArgs& args, const Options& options, bool index64, void* workspace) {
+    const char* parts_policy = std::getenv("DEEP_SELECT_SPLIT_PARTS");
+    if (options.mode == Mode::GlobalHistogram && options.parts == 1 && args.topk > 2048 &&
+        args.vocab_size < 32u * args.topk && parts_policy && std::strcmp(parts_policy, "inf") == 0) {
+        auto* global = static_cast<uint32_t*>(workspace);
+        auto* selected_pairs = args.sorted_index
+            ? reinterpret_cast<uint64_t*>(global + size_t(args.batch_size) * ROW_WORDS) : nullptr;
+        finalize_single_partition<<<args.batch_size, THREADS, sizeof(ScanTypes<4096>::Memory), args.stream>>>(
+            args, index64, global, selected_pairs);
+        check_hip(hipGetLastError(), "finalize single split partition");
+        if (args.sorted_index) {
+            launch_bitmap_indices(args, index64, global, selected_pairs);
+            check_hip(hipGetLastError(), "sort single split partition");
+        }
+        return;
+    }
     if (args.topk == 1 && extended_histogram(options.mode)) {
         auto* partials = static_cast<uint64_t*>(workspace);
         select_top1<false><<<args.batch_size * options.parts, THREADS, 0, args.stream>>>(

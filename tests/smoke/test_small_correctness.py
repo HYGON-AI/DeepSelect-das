@@ -198,7 +198,7 @@ def main():
     parser.add_argument("--keep-going", action="store_true")
     args = parser.parse_args()
 
-    check(torch.cuda.is_available(), "当前环境无法访问 DCU")
+    check(torch.cuda.is_available(), "当前环境无法访问 HCU")
     print("设备：", torch.cuda.get_device_name(0), flush=True)
     print("扩展：", deep_select.interface._backend.__file__, flush=True)
 

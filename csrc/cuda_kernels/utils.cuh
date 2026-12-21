@@ -8,7 +8,7 @@
 // Original used 5-step Hillis-Steele (offsets 1,2,4,8,16) with CUDA PTX
 // `shfl.sync.up.b32` / `shfl.sync.down.b32` and a 32-bit lane mask 0xffffffff.
 //
-// gx938 (Hygon DCU) has wavefront size = 64 threads.
+// gx938 (Hygon HCU) has wavefront size = 64 threads.
 // Changes:
 //   1. Loop runs 6 steps: offsets 1,2,4,8,16,32.
 //   2. PTX replaced by HIP C++ intrinsics __shfl_up / __shfl_down with width=64.
