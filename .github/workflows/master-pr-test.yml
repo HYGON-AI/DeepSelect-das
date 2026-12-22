@@ -1,0 +1,16 @@
+name: master-pr-test
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: >-
+      github.event.label.name == 'ready hcu' &&
+      contains(github.event.pull_request.labels.*.name, 'ready hcu')
+    uses: HYGON-AI/DeepSelect-das/.github/workflows/pr-test.yml@master
