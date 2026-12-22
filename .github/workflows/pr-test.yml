@@ -1,0 +1,173 @@
+name: master-pr-test
+
+on:
+  push:
+    branches: [master]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepselect-master-pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  DTK_PATH: /opt/dtk
+  ROCM_HOME: /opt/dtk
+  DEEP_SELECT_BUILD_TARGET_PLATFORM: HIP
+  DS_HIP_ARCH: gfx938
+  MAX_JOBS: "32"
+
+jobs:
+  build:
+    name: 构建 HIP wheel（DTK 2610、Torch 2.13）
+    if: >-
+      ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request_target' &&
+           github.event.label.name == 'ready hcu' &&
+           contains(github.event.pull_request.labels.*.name, 'ready hcu')) }}
+    outputs:
+      revision: ${{ steps.checkout.outputs.commit }}
+      torch_version: ${{ steps.wheel.outputs.torch_version }}
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+    defaults:
+      run:
+        shell: bash
+        working-directory: deepselect
+    env:
+      DTK_VERSION: "2610"
+      TORCH_VERSION: "2.13.0"
+      TRITON_VERSION: "3.7.0"
+    steps:
+      - name: 检出代码
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 PR 合并
+        if: ${{ github.event_name == 'pull_request_target' }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "${PR_BASE_SHA}"
+          test "$(git rev-parse HEAD^2)" = "${PR_HEAD_SHA}"
+
+      - name: 校验 DTK 并安装依赖
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          export ROCM_HOME="${DTK_PATH}"
+          export PATH="${DTK_PATH}/llvm/bin:${PATH}"
+          hipcc --version
+          : "${PYPI_URL:?Missing PYPI_URL}"
+          export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+          export PIP_TRUSTED_HOST="$(python3 -c 'import os, urllib.parse; print(urllib.parse.urlparse(os.environ["PIP_INDEX_URL"]).hostname)')"
+          python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
+          python3 -m pip install --no-cache-dir numpy setuptools wheel packaging "triton==${TRITON_VERSION}"
+          python3 -c "import torch, triton; assert torch.version.hip; print(torch.__version__, triton.__version__)"
+
+      - name: 构建 HIP wheel
+        id: wheel
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          export ROCM_HOME="${DTK_PATH}"
+          export PATH="${DTK_PATH}/llvm/bin:${PATH}"
+          DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP python3 setup.py bdist_wheel
+          python3 -c "import torch; print('torch_version=' + torch.__version__)" >> "${GITHUB_OUTPUT}"
+
+      - name: 保存测试 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepselect-master-wheel-torch213
+          path: deepselect/dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 清理工作区
+        if: always()
+        run: git clean -ffdx
+
+  test:
+    name: 测试 HIP wheel（DTK 2610、Torch 2.13、单卡）
+    needs: build
+    if: ${{ needs.build.result == 'success' }}
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      options: --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video
+    defaults:
+      run:
+        shell: bash
+        working-directory: deepselect
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          ref: ${{ needs.build.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 下载测试 wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepselect-master-wheel-torch213
+          path: deepselect/dist
+
+      - name: 安装 wheel 并运行 BF16 测试
+        env:
+          TORCH_VERSION: ${{ needs.build.outputs.torch_version }}
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          export ROCM_HOME="${DTK_PATH}"
+          export PATH="${DTK_PATH}/llvm/bin:${PATH}"
+          : "${PYPI_URL:?Missing PYPI_URL}"
+          export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk2610/+simple/"
+          export PIP_TRUSTED_HOST="$(python3 -c 'import os, urllib.parse; print(urllib.parse.urlparse(os.environ["PIP_INDEX_URL"]).hostname)')"
+          python3 -m pip install --no-cache-dir "torch==${TORCH_VERSION:?}" numpy "triton==3.7.0"
+          python3 -m pip install --force-reinstall --no-deps dist/*.whl
+          repo_dir="${GITHUB_WORKSPACE}/deepselect"
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "${test_dir}"' EXIT
+          exec > >(tee master-test.log) 2>&1
+          cd "${test_dir}"
+          unset PYTHONPATH
+          export PYTHONNOUSERSITE=1
+          python3 "${repo_dir}/tests/smoke/test_small_correctness.py" --stage smoke
+          python3 "${repo_dir}/tests/smoke/test_small_correctness.py" --stage boundaries
+          python3 "${repo_dir}/tests/smoke/test_small_correctness.py" --stage variable
+          python3 "${repo_dir}/tests/test.py" --dtype bf16
+
+      - name: 保存 HIP 测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepselect-master-test-torch213
+          path: deepselect/master-test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 清理工作区
+        if: always()
+        run: git clean -ffdx

@@ -1,0 +1,112 @@
+name: master-release-pypi
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepselect-master-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  DTK_PATH: /opt/dtk
+  ROCM_HOME: /opt/dtk
+  DEEP_SELECT_BUILD_TARGET_PLATFORM: HIP
+  DS_HIP_ARCH: gfx938
+  MAX_JOBS: "32"
+
+jobs:
+  build_and_publish:
+    name: 构建并上传 HIP wheel（DTK 2610、Torch 2.13）
+    if: github.ref == 'refs/heads/master'
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+    defaults:
+      run:
+        shell: bash
+        working-directory: deepselect
+    env:
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      DTK_PATH: /opt/dtk
+      ROCM_HOME: /opt/dtk
+      DTK_VERSION: "2610"
+      TORCH_VERSION: "2.13.0"
+      TRITON_VERSION: "3.7.0"
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 DTK 并安装依赖
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          export ROCM_HOME="${DTK_PATH}"
+          export PATH="${DTK_PATH}/llvm/bin:${PATH}"
+          hipcc --version
+          : "${PYPI_URL:?Missing PYPI_URL}"
+          export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+          export PIP_TRUSTED_HOST="$(python3 -c 'import os, urllib.parse; print(urllib.parse.urlparse(os.environ["PIP_INDEX_URL"]).hostname)')"
+          python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
+          python3 -m pip install --no-cache-dir numpy setuptools wheel packaging ciupload "triton==${TRITON_VERSION}"
+          python3 -c "import torch, triton; assert torch.version.hip; print(torch.__version__, triton.__version__)"
+
+      - name: 构建 HIP wheel
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          export ROCM_HOME="${DTK_PATH}"
+          export PATH="${DTK_PATH}/llvm/bin:${PATH}"
+          DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP python3 setup.py bdist_wheel
+
+      - name: 写入 DAS 本地版本
+        run: |
+          set -euo pipefail
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VERSION}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "${SOURCE_SHA:0:6}" \
+            --outputdir output \
+            -f dist/*.whl
+
+      - name: 保存发布 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepselect-master-release-torch213
+          path: deepselect/output/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 上传 NIGHTLY 软件包
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${PYPI_PASSWORD:?PYPI_PASSWORD must be configured to publish}"
+          CIUpload NIGHTLY \
+            --devpi_url "${PYPI_URL}" \
+            --dtk_version "${DTK_VERSION}" \
+            --password "${PYPI_PASSWORD}" \
+            --record \
+            -f output/*.whl
+
+      - name: 清理工作区
+        if: always()
+        run: git clean -ffdx
