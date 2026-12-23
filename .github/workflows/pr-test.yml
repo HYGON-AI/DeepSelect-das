@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hcu:
-    name: DTK ${{ matrix.dtk_version }}, torch ${{ matrix.torch_version }}
+  build:
+    name: 构建 HCU wheel（DTK ${{ matrix.dtk_version }}、Torch ${{ matrix.torch_version }}）
     # Reapply this label after each PR update to approve that revision.
     if: ${{ github.event.label.name == 'ready hcu' && contains(github.event.pull_request.labels.*.name, 'ready hcu') }}
     strategy:
@@ -29,14 +29,258 @@ jobs:
             torch_version: "2.13.0"
             triton_version: "3.7.0"
             image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
-    uses: ./.github/workflows/build-test-wheel.yml
-    with:
-      dtk_version: ${{ matrix.dtk_version }}
-      torch_version: ${{ matrix.torch_version }}
-      triton_version: ${{ matrix.triton_version }}
-      image: ${{ matrix.image }}
-      checkout_ref: refs/pull/${{ github.event.pull_request.number }}/merge
-      source_sha: ${{ github.event.pull_request.head.sha }}
-      base_sha: ${{ github.event.pull_request.base.sha }}
-      run_tests: true
-      publish: false
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: deepselect
+    env:
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      MAX_JOBS: "32"
+      DEEP_SELECT_BUILD_TARGET_PLATFORM: HCU
+      PYTORCH_ROCM_ARCH: "gfx936;gfx938"
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      TRITON_VERSION: ${{ matrix.triton_version }}
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 PR 合并提交
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_parent="$(git rev-parse HEAD^1)"
+          head_parent="$(git rev-parse HEAD^2)"
+          if [[ "${base_parent}" != "${PR_BASE_SHA}" || "${head_parent}" != "${PR_HEAD_SHA}" ]]; then
+            echo "::error::PR changed after approval; remove and reapply the ready hcu label." >&2
+            exit 1
+          fi
+
+      - name: 配置 pip 源
+        run: |
+          set -euo pipefail
+          dtk_index="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+          trusted_host="${dtk_index#*://}"
+          trusted_host="${trusted_host%%/*}"
+          trusted_host="${trusted_host%%:*}"
+          mkdir -p ~/.pip
+          printf '%s\n' '[global]' "index-url = ${dtk_index}" \
+            "trusted-host = ${trusted_host}" > ~/.pip/pip.conf
+
+      - name: 检查 DTK 并安装构建依赖
+        run: |
+          set -euo pipefail
+          test -f /opt/dtk/env.sh
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+          hipcc --version
+          python3 -m pip install --no-cache-dir --upgrade --pre "torch==${TORCH_VERSION}.*"
+          python3 -m pip install --no-cache-dir numpy setuptools wheel packaging ciupload
+          python3 -m pip install --no-cache-dir "triton==${TRITON_VERSION}"
+          python3 -c "import torch, triton; assert torch.version.hip, 'HIP-enabled PyTorch is required'; print('torch:', torch.__version__, 'HIP:', torch.version.hip, 'triton:', triton.__version__)"
+
+      - name: 构建并检查 HCU wheel
+        run: |
+          set -euo pipefail
+
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+
+          export DEEP_SELECT_BUILD_TARGET_PLATFORM=HCU
+          # Build both supported devices even on a runner without an HCU.
+          export PYTORCH_ROCM_ARCH="gfx936;gfx938"
+          hipcc --version
+          python3 setup.py bdist_wheel
+
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          [[ ${#wheels[@]} -eq 1 ]] || {
+            echo "Expected exactly one DeepSelect wheel, found ${#wheels[@]}" >&2
+            exit 1
+          }
+          python3 - "${wheels[0]}" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as wheel:
+              assert any(name.startswith("deep_select/deep_select_hcu") and name.endswith(".so")
+                         for name in wheel.namelist()), "The wheel does not contain the HCU extension"
+          print(f"Built HCU wheel: {sys.argv[1]}")
+          PY
+
+      - name: 写入 DAS 本地版本
+        run: |
+          set -euo pipefail
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VERSION}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "${SOURCE_SHA:0:6}" \
+            --outputdir output \
+            -f dist/*.whl
+          python3 -c "import torch; print('torch==' + torch.__version__)" > output/torch-requirement.txt
+
+      - name: 保存测试用 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepselect-wheel-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: deepselect/output/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 清理工作区
+        if: always()
+        run: git clean -ffdx
+
+  test:
+    name: HCU 单卡测试（DTK ${{ matrix.dtk_version }}、Torch ${{ matrix.torch_version }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "2604"
+            torch_version: "2.11.0"
+            triton_version: "3.6.0"
+            image: hcu/base/dtk:26.04-rockylinux8.6-py3.12
+          - dtk_version: "2610"
+            torch_version: "2.13.0"
+            triton_version: "3.7.0"
+            image: hcu/base/dtk:26.10-rockylinux8.6-py3.12
+    needs: build
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/${{ matrix.image }}
+      options: --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video
+    defaults:
+      run:
+        shell: bash
+        working-directory: deepselect
+    env:
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      ARTIFACT_DIR: ${{ github.workspace }}/deepselect/test-results
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          path: deepselect
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 PR 合并提交
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_parent="$(git rev-parse HEAD^1)"
+          head_parent="$(git rev-parse HEAD^2)"
+          if [[ "${base_parent}" != "${PR_BASE_SHA}" || "${head_parent}" != "${PR_HEAD_SHA}" ]]; then
+            echo "::error::PR changed after approval; remove and reapply the ready hcu label." >&2
+            exit 1
+          fi
+
+      - name: 配置 pip 源
+        run: |
+          set -euo pipefail
+          dtk_index="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+          trusted_host="${dtk_index#*://}"
+          trusted_host="${trusted_host%%/*}"
+          trusted_host="${trusted_host%%:*}"
+          mkdir -p ~/.pip
+          printf '%s\n' '[global]' "index-url = ${dtk_index}" \
+            "trusted-host = ${trusted_host}" > ~/.pip/pip.conf
+
+      - name: 下载测试用 wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepselect-wheel-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: wheel-artifact
+
+      - name: 校验 wheel 和依赖文件
+        run: |
+          set -euo pipefail
+          wheel_dir="${GITHUB_WORKSPACE}/wheel-artifact"
+          shopt -s nullglob
+          wheels=("${wheel_dir}"/*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]] || {
+            echo "Expected one wheel in ${wheel_dir}, found ${#wheels[@]}" >&2
+            exit 1
+          }
+          test -f "${wheel_dir}/torch-requirement.txt"
+          echo "WHEEL_PATH=${wheels[0]}" >> "${GITHUB_ENV}"
+          echo "TORCH_REQUIREMENT=${wheel_dir}/torch-requirement.txt" >> "${GITHUB_ENV}"
+
+      - name: 安装 wheel 并运行单卡测试
+        run: |
+          set -euo pipefail
+
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+
+          : "${WHEEL_PATH:?WHEEL_PATH must point to the wheel from the build job}"
+          repo_dir="$(pwd -P)"
+          python3 -m pip install --no-cache-dir -r "${TORCH_REQUIREMENT:?}" numpy pytest
+          python3 -m pip install --force-reinstall --no-deps "${WHEEL_PATH}"
+
+          # Keep the checkout off sys.path so imports resolve to the installed wheel.
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "${test_dir}"' EXIT
+          cd "${test_dir}"
+          unset PYTHONPATH
+          export PYTHONNOUSERSITE=1
+          python3 - "${repo_dir}" <<'PY'
+          import pathlib
+          import sys
+
+          import torch
+
+          assert torch.version.hip, "HIP-enabled PyTorch is required"
+          assert torch.cuda.is_available(), "No HCU is available; refusing to skip the HCU suite"
+          assert torch.cuda.device_count() == 1, "This job requires exactly one visible HCU"
+          device = torch.cuda.get_device_properties(0)
+          arch = device.gcnArchName.split(":")[0]
+          assert arch in ("gfx936", "gfx938"), f"Unsupported HCU architecture: {arch}"
+
+          import deep_select
+          import deep_select.deep_select_hcu
+
+          assert not pathlib.Path(deep_select.__file__).resolve().is_relative_to(
+              pathlib.Path(sys.argv[1]).resolve()
+          ), "DeepSelect was imported from the source checkout"
+          print(f"torch={torch.__version__}, HIP={torch.version.hip}, device={device}")
+          print(f"DeepSelect={deep_select.__version__}, installed at {deep_select.__file__}")
+          PY
+          mkdir -p "${ARTIFACT_DIR:?}"
+          python3 -m pytest --import-mode=importlib -v -ra \
+            --junitxml="${ARTIFACT_DIR:?}/pytest-hcu.xml" "${repo_dir}/tests/test_hcu.py"
+
+      - name: 保存 HCU 测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepselect-test-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: deepselect/test-results/pytest-hcu.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 清理工作区
+        if: always()
+        run: git clean -ffdx
