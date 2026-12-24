@@ -13,6 +13,7 @@ enum class Mode {
     GdsBoth,
     GlobalHistogram,
     GlobalBoth,
+    EndPartitions,
 };
 
 struct Options {

@@ -21,7 +21,10 @@ Usage caveats:
 #include "cuda_kernels/utils.cuh"
 #include "cuda_kernels/common_parts.cuh"
 
+#include <rocprim/block/block_radix_sort.hpp>
+
 namespace topk_select_bf16_normal {
+
 
 template<typename Config>
 class TopkSelectKernelBF16Normal : public topk_select_common::TopkSelectKernelBF16Base<Config> {
@@ -48,6 +51,7 @@ public:
     static constexpr bool HAS_PARTIAL_ROUNDS = NUM_SEGS_PER_ROUND > NUM_TAIL_SEGS;
     struct SharedMemoryPlan : SharedMemoryPlanBase {};
 
+    template<bool SortExact = false>
     static __device__ __forceinline__
     void topk_select_kernel_devfunc(const TopkSelectArgs &args) {
         // [GX938-PORT] TmaParams removed from devfunc signature; TMA is replaced with
@@ -154,10 +158,50 @@ public:
             return;
         }
 
-        BF16Base::template stage_output_and_epilogue<Config::sorted_index>(
-            smem, *reinterpret_cast<typename EpilogueT::BlockRadixSortTempStorageT*>(smem.incoming_topk_pairs), args,
-            batch_idx, end_vocab_idx, warp_idx, lane_idx,
-            reg_surv);  // [GX938-PORT] pass register survivor arrays
+        if constexpr (SortExact && MAX_TOPK == 512) {
+            static_assert(MAX_TOPK == 512 && NUM_THREADS == 256 &&
+                          Config::sorted_index && !Config::sorted_value && !Config::return_value);
+            static_assert(sizeof(SharedMemoryPlan) >= 512 * sizeof(uint32_t));
+            const int64_t offset = args.output_idx_offset ? args.output_idx_offset[batch_idx] : 0;
+            auto* out = static_cast<OutIdxT*>(args.output_index)
+                      + uint64_t(batch_idx) * args.stride_output_index_batch;
+            uint32_t x = uint32_t(reg_surv.get(0));
+            uint32_t y = uint32_t(reg_surv.get(1));
+            // All waves must finish the scan before reusing its shared storage.
+            __syncthreads();
+            topk_select_common::sort_index_pair_512(x, y, reinterpret_cast<uint32_t*>(&smem));
+            out[2 * threadIdx.x] = OutIdxT(offset + x);
+            out[2 * threadIdx.x + 1] = OutIdxT(offset + y);
+        } else if constexpr (SortExact) {
+            static_assert(NUM_THREADS == 256 && Config::sorted_index &&
+                          !Config::sorted_value && !Config::return_value);
+            constexpr unsigned items = MAX_TOPK / NUM_THREADS;
+            static_assert(sizeof(SharedMemoryPlan) >= MAX_TOPK * sizeof(uint32_t));
+            uint32_t keys[items];
+            #pragma unroll
+            for (unsigned i = 0; i < items; ++i)
+                keys[i] = uint32_t(reg_surv.get(i));
+
+            // Sort logical columns before applying the signed row offset.
+            __syncthreads();
+            using Sort = rocprim::block_radix_sort<uint32_t, NUM_THREADS, items,
+                                                    rocprim::empty_type, 1, 1, 4>;
+            using Storage = typename Sort::storage_type;
+            static_assert(sizeof(Storage) <= sizeof(SharedMemoryPlan));
+            static_assert(alignof(Storage) <= alignof(SharedMemoryPlan));
+            auto& storage = *reinterpret_cast<Storage*>(&smem);
+            Sort{}.sort_to_striped(keys, storage, 0, 32u - __clz(end_vocab_idx - 1));
+            const int64_t offset = args.output_idx_offset ? args.output_idx_offset[batch_idx] : 0;
+            auto* out = static_cast<OutIdxT*>(args.output_index)
+                      + uint64_t(batch_idx) * args.stride_output_index_batch;
+            #pragma unroll
+            for (unsigned i = 0; i < items; ++i)
+                out[threadIdx.x + i * NUM_THREADS] = OutIdxT(offset + keys[i]);
+        } else {
+            BF16Base::template stage_output_and_epilogue<Config::sorted_index>(
+                smem, *reinterpret_cast<typename EpilogueT::BlockRadixSortTempStorageT*>(smem.incoming_topk_pairs),
+                args, batch_idx, end_vocab_idx, warp_idx, lane_idx, reg_surv);
+        }
     }
 };
 
@@ -181,6 +225,12 @@ __global__ void topk_kernel(const TopkSelectArgs args) {
     Kernel::topk_select_kernel_devfunc(args);
 }
 
+// Keep the generic kernel for partial K and value outputs.
+template<typename Kernel>
+__global__ void ordered_index_kernel(const TopkSelectArgs args) {
+    Kernel::template topk_select_kernel_devfunc<true>(args);
+}
+
 template<typename Config>
 void run_topk_select_kernel(const TopkSelectArgs &args) {
     KU_ASSERT(args.sorted_value == Config::sorted_value, "Dispatch failure");
@@ -196,6 +246,11 @@ void run_topk_select_kernel(const TopkSelectArgs &args) {
     static_assert(INPUT_STRIDE_ALIGNMENT_REQUIREMENT % 16 == 0);
 
     auto kernel = topk_kernel<Kernel>;
+    if constexpr (Kernel::NUM_THREADS == 256 &&
+                  Config::sorted_index && !Config::sorted_value && !Config::return_value) {
+        if (args.topk == Kernel::MAX_TOPK && !args.begin_ptr)
+            kernel = ordered_index_kernel<Kernel>;
+    }
     constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
     // Target-specific bound for gfx938.
     // The kernel also declares a static shared ds_nan_flag.

@@ -41,13 +41,13 @@ DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP \
 
 For a smaller development build, set `DEEP_SELECT_BUILD_MAX_TOPK=2048` to compile only the 2048 tier for the ordinary scan path. Calls that reach this path with `topk <= 2048` use that tier. Use a separate `--build-temp` directory when switching configurations.
 
-After updating the sources, rebuild the extension with a fresh `--build-temp` directory before starting a new Python process. This avoids reusing stale objects after changes to shared kernel headers. The streaming kernels are included in the HIP build and require no additional dependencies or API changes.
+After updating the sources, rebuild the extension with a fresh `--build-temp` directory before starting a new Python process. This avoids reusing stale objects after changes to shared kernel headers. The HIP build includes the streaming kernels and uses the rocPRIM headers from DTK for index ordering.
 
 ## Usage
 
 HIP builds of PyTorch expose the device through `torch.cuda`, so the examples use `device="cuda"`.
 
-Partitioning is disabled by default. To enable it, set these environment variables before running your program:
+Partitioning is disabled by default. To enable it for eligible shapes, set both variables before running your program.
 
 ```bash
 export DEEP_SELECT_SPLIT_MODE=global_histogram
@@ -80,31 +80,60 @@ DeepSelect allocates aligned output buffers, which may have padding between rows
 
 `DEEP_SELECT_SHORT_ROW_POLICY=auto` is the default. It selects streaming for supported combinations of input dimensions and options, while retaining the existing short-row and ordinary scan paths for other cases. Streaming does not require partitioning to be enabled, and callers do not need to select a kernel explicitly.
 
-Streaming requires full-length rows (`begin=None` and `end=None`), `sorted=False`, and supported input dimensions and alignment. Passing an `end` tensor, including one containing only full-length bounds, falls back to the existing variable-length scan. The alignment requirements described above still apply.
+For full-length rows, the streaming path requires `begin=None`, `sorted=False`, and supported input dimensions and alignment. On 72-CU devices, the default policy also supports per-row bounds for the index-only cases described below.
 
-For diagnostics, set the policy before running your program:
-
-```bash
-export DEEP_SELECT_SHORT_ROW_POLICY=legacy
-```
-
-`legacy` disables streaming and uses the previous dispatch rules. `streaming` requests streaming wherever its eligibility checks pass; it does not bypass those checks and is not recommended as a performance setting for all shapes. Leave the policy unset or use `auto` for normal operation. The policy does not change the API, BF16 input dtype, index dtype, or index-ordering semantics.
+For diagnostics, set `DEEP_SELECT_SHORT_ROW_POLICY=legacy` to disable streaming and send variable-length requests to the ordinary scan. For full-length rows, `streaming` requests streaming wherever its eligibility checks pass. With an `end` tensor, `streaming` follows the same shape rules as `auto`. Leave the policy unset or use `auto` for normal operation.
 
 ### Variable-length rows
 
-`end` is a contiguous `torch.int32` device tensor of shape `(batch_size,)` that sets the exclusive upper bound for each row. Each bound must be between `0` and `vocab_size`, inclusive. Rows with fewer than `topk` valid elements are padded with `value_oob_fill_value` (default `-inf`) and `idx_oob_fill_value` (default `2147483647`).
-
-For full-length rows, omit `end` or pass `end=None`. An `end` tensor whose entries all equal `vocab_size` describes the same valid range, but providing any `end` tensor disables the current optimized short-row and split paths. These paths also depend on the input dimensions and configuration. For variable-length rows, pass the actual per-row bounds as shown below. Benchmark reports should distinguish calls with `end=None` from calls with an `end` tensor.
+Pass `end` as a contiguous `torch.int32` tensor of shape `(batch_size,)` on the same device as `scores`. Row `r` selects from `scores[r, :end[r]]`, with `0 <= end[r] <= vocab_size`. Omit `end` or pass `end=None` for full-length rows.
 
 ```python
-batch_size, vocab_size, topk = 2, 131072, 1024
-scores = torch.randn(batch_size, vocab_size, dtype=torch.bfloat16, device="cuda")
-end = torch.tensor([vocab_size, 128], dtype=torch.int32, device=scores.device)
+import torch
+import deep_select
 
-values, indices = deep_select.topk(scores, topk, end=end, idx_oob_fill_value=-1)
+scores = torch.randn(4, 16384, dtype=torch.bfloat16, device="cuda")
+end = torch.tensor([16384, 16377, 512, 128], dtype=torch.int32, device=scores.device)
+
+_, indices = deep_select.topk(
+    scores,
+    512,
+    end=end,
+    sorted_index=True,
+    indices_type=torch.int32,
+    return_value=False,
+    idx_oob_fill_value=-1,
+)
 ```
 
-`output_idx_offset` optionally adds a per-row offset to valid indices. Padding keeps the original fill value. Leave `begin` and `hint` set to `None`.
+When a row has at most `topk` valid elements, DeepSelect copies them in column order and fills the remaining slots. In this example the last row starts with indices 0 through 127, followed by 384 copies of `-1`. The default index and value fills are `2147483647` and `-inf`. The optional `output_idx_offset` applies only to valid indices. Leave `begin` and `hint` set to `None`.
+
+The host selects a path using the physical shape and call options. Each kernel reads the current bounds on the device. For HIP Graph replay, update the captured `end` tensor in place before replaying the graph. Benchmark `end=None` and a supplied `end` tensor separately, even when every bound equals the physical width.
+
+#### Dispatch with per-row bounds
+
+On 72-CU devices, the default short-row policy considers specialized kernels when `return_value=False`, `sorted=False`, and `begin=None`. The input must start at a 16-byte aligned address and meet the row stride requirements above. The eligible range is 1–256 rows and 2,048–65,536 physical columns, with `vocab_size > topk`. The [dispatcher](csrc/cuda_kernels/v3/topk_dispatch.h) checks the exact shape and options.
+
+| Requested K | Eligible paths with `end` | Index order |
+|---|---|---|
+| 1 | Direct maximum | Either setting |
+| 512 | Cached dense, dense, streaming or four partitions | Either setting |
+| Other K | Cached dense, dense or streaming for selected shapes | `sorted_index=False` |
+
+The ordinary scan handles all remaining variable-length requests, including calls that return values. For example, with K=512 and 16,384 columns, the default policy selects dense for 192 rows and streaming for 48 rows. For 16 rows it selects streaming by default and four partitions when enabled as described below.
+
+For K=512, four partitions require 1–32 rows and 12,289–32,768 columns. With at most 16 rows the upper bound increases to 65,536 columns. Set `DEEP_SELECT_SPLIT_MODE` to `global_histogram` or `global_both` and leave `DEEP_SELECT_SPLIT_PARTS` unset or set it to `auto`, `inf` or `4`. Each partition selects candidates from the valid prefix, then a second kernel merges the candidates. Partitioning is off by default.
+
+### Ordering by logical column
+
+Set `sorted_index=True` to return selected logical indices in ascending order. With the default four-tier build and `return_value=False`, the ordinary scan fuses ordering into the selection kernel when K exactly matches a tier. This applies to both full-length and variable-length rows.
+
+| Exact K | Ordering inside the ordinary scan |
+|---|---|
+| 512 | Bitonic network in registers with cross-wave exchanges |
+| 1024, 2048, 4096 | rocPRIM block radix sort on the bits needed for the valid column range |
+
+Both methods reuse the scan's shared memory and add the row offset after sorting. Other K values and calls with `return_value=True` use the general output path in the ordinary scan. Specialized short-row and partitioned paths keep their own ordering logic. Leave `sorted_index=False` when the order of selected indices does not matter.
 
 ### NaN handling
 
