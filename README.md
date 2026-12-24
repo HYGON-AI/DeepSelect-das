@@ -121,6 +121,10 @@ PYTHONPATH=. python3 tests/smoke/test_small_correctness.py --stage variable
 PYTHONPATH=. python3 tests/test.py --dtype bf16
 ```
 
+### Trigger HCU tests with the `ready hcu` label
+
+On a PR targeting `master`, open **Labels** in the sidebar and select `ready hcu` to build the wheel and run tests on a single HCU. After pushing new commits, remove and reapply the label to test the latest revision.
+
 ## Citation
 
 This port builds on the upstream algorithm and implementation and retains the MIT license. See [DeepSeek DeepSelect](https://github.com/deepseek-ai/DeepSelect) and the [MIT License](LICENSE).
