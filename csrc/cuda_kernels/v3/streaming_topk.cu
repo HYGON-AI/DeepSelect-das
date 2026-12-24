@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include "streaming/topk_epilogue.cuh"
+#include "end_row.cuh"
 #include <stdexcept>
 #include <string>
 
@@ -86,14 +87,22 @@ __device__ int scan_partition(typename StreamConfig<Capacity, ThreadCount, Depth
     return kept;
 }
 
-template<class Index, int Capacity, int ThreadCount, int Depth>
+template<class Index, int Capacity, int ThreadCount, int Depth, bool HasEnd>
 __global__ __launch_bounds__(ThreadCount) void short_streaming_kernel(TopkSelectArgs args) {
     using Config = StreamConfig<Capacity, ThreadCount, Depth>;
     extern __shared__ __align__(16) unsigned char shared[];
     auto& work = *reinterpret_cast<typename Config::Work*>(shared);
     const int row = blockIdx.x;
     const auto* input = static_cast<const uint16_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
-    const int count = scan_partition<Capacity, ThreadCount, Depth>(work, input, args.vocab_size, args.topk);
+    uint32_t length = args.vocab_size;
+    if constexpr (HasEnd) {
+        length = __ldg(args.end_ptr + row);
+        if (length <= args.topk) {
+            topk_select_bf16_end::copy_row<Index>(args, row, length);
+            return;
+        }
+    }
+    const int count = scan_partition<Capacity, ThreadCount, Depth>(work, input, length, args.topk);
     bool nan = false;
     for (int position = threadIdx.x; position < count; position += ThreadCount)
         nan |= (work.keys[position] >> payload_bits) == uint16_t(~0u);
@@ -105,9 +114,9 @@ __global__ __launch_bounds__(ThreadCount) void short_streaming_kernel(TopkSelect
         return;
     }
     const bool values = args.return_value && args.output_value;
-    if (args.sorted_index && (args.vocab_size + Config::tile - 1) / Config::tile > Depth) {
+    if (args.sorted_index && (length + Config::tile - 1) / Config::tile > Depth) {
         auto& output = *reinterpret_cast<typename Config::Output*>(shared);
-        index_windows<ThreadCount, Capacity, Config::tile>(output.keys, count, args.vocab_size,
+        index_windows<ThreadCount, Capacity, Config::tile>(output.keys, count, length,
                                                           output.windows, output.scan);
         if (values)
             write_outputs<uint16_t, Index, ThreadCount, true, true>(args, row, count, output.keys, output.windows.gather);
@@ -120,38 +129,43 @@ __global__ __launch_bounds__(ThreadCount) void short_streaming_kernel(TopkSelect
     }
 }
 
-template<class Index, int Capacity, int ThreadCount, int Depth>
+template<class Index, int Capacity, int ThreadCount, int Depth, bool HasEnd>
 void launch(const TopkSelectArgs& args) {
     using Config = StreamConfig<Capacity, ThreadCount, Depth>;
     const size_t bytes = args.sorted_index && sizeof(typename Config::Output) > sizeof(typename Config::Work)
         ? sizeof(typename Config::Output) : sizeof(typename Config::Work);
-    hipLaunchKernelGGL((short_streaming_kernel<Index, Capacity, ThreadCount, Depth>),
+    hipLaunchKernelGGL((short_streaming_kernel<Index, Capacity, ThreadCount, Depth, HasEnd>),
                       dim3(args.batch_size), dim3(ThreadCount), bytes, args.stream, args);
 }
 
-template<class Index, int Capacity>
+template<class Index, int Capacity, bool HasEnd = false>
 void launch_shape(const TopkSelectArgs& args, uint32_t compute_units) {
     if (args.batch_size <= compute_units)
-        launch<Index, Capacity, 256, 5>(args);
+        launch<Index, Capacity, 256, 5, HasEnd>(args);
     else
-        launch<Index, Capacity, 128, 3>(args);
+        launch<Index, Capacity, 128, 3, HasEnd>(args);
 }
 
-template<class Index>
+template<class Index, bool HasEnd>
 void launch_capacity(const TopkSelectArgs& args, uint32_t compute_units) {
     if (args.topk <= 128)
-        launch_shape<Index, 128>(args, compute_units);
+        launch_shape<Index, 128, HasEnd>(args, compute_units);
     else if (args.topk <= 512)
-        launch_shape<Index, 512>(args, compute_units);
+        launch_shape<Index, 512, HasEnd>(args, compute_units);
     else
-        launch_shape<Index, 1024>(args, compute_units);
+        launch_shape<Index, 1024, HasEnd>(args, compute_units);
 }
 
 void run(const TopkSelectArgs& args, bool index64, uint32_t compute_units) {
-    if (index64)
-        launch_capacity<int64_t>(args, compute_units);
+    if (args.end_ptr) {
+        if (index64)
+            launch_capacity<int64_t, true>(args, compute_units);
+        else
+            launch_capacity<int32_t, true>(args, compute_units);
+    } else if (index64)
+        launch_capacity<int64_t, false>(args, compute_units);
     else
-        launch_capacity<int32_t>(args, compute_units);
+        launch_capacity<int32_t, false>(args, compute_units);
     const auto status = hipGetLastError();
     if (status != hipSuccess)
         throw std::runtime_error(std::string("launch short streaming: ") + hipGetErrorString(status));
