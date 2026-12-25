@@ -1,6 +1,7 @@
 // This file contains only the host-side topk() function and pybind11 module.
 // Kernel template instantiations are in separate files for parallel compilation.
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
 
@@ -153,11 +154,17 @@ void topk(
         check_dim0_stride("value", *output_value, OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT);
     }
 
-    // [GX938-PORT] cudaDeviceProp* → hipDeviceProp_t* (PyTorch ROCm maps
-    // at::cuda::getDeviceProperties to return hipDeviceProp_t*).
-    // ORIGINAL: cudaDeviceProp* device_prop = at::cuda::getDeviceProperties(...);
+    // Use the input device for both scheduling and the launch stream.
+    c10::OptionalDeviceGuard device_guard;
+    if (at::cuda::current_device() != input.get_device())
+        device_guard.reset_device(input.device());
+    TORCH_CHECK(output_index.device() == input.device() &&
+                (!output_value || output_value->device() == input.device()) &&
+                (!end || end->device() == input.device()) &&
+                (!output_idx_offset || output_idx_offset->device() == input.device()),
+                "TopK inputs and outputs must be on the same device");
     hipDeviceProp_t* device_prop = reinterpret_cast<hipDeviceProp_t*>(
-        at::cuda::getDeviceProperties(at::cuda::current_device()));
+        at::cuda::getDeviceProperties(input.get_device()));
     TORCH_CHECK(device_prop != nullptr);
 
     TopkSelectArgs args = {
@@ -192,11 +199,8 @@ void topk(
         at::cuda::getCurrentCUDAStream().stream()
     };
 
-    uint32_t num_sm = device_prop->multiProcessorCount;
-    // [GX938-PORT] num_waves was used for wave-split dispatch (occ=2 vs occ=1).
-    // All gx938 configs use occ=1 only — wave-split removed.
-    // uint32_t num_waves = (batch_size + num_sm-1) / num_sm;  // ORIGINAL
-    (void)num_sm;  // [GX938-PORT] suppress unused warning
+    const uint32_t num_sm = device_prop->multiProcessorCount;
+    TORCH_CHECK(num_sm > 0, "Invalid device CU count");
 
     // [GX938-PORT] bf16-only: fp32 branch removed (v3_fp32 deleted).
     // Only the bf16 normal variant is kept.
@@ -218,7 +222,7 @@ void topk(
             return;
         }
         if (decision.path == topk_select_bf16_dispatch::Path::ShortRow) {
-            topk_select_bf16_split::run_short_row(args, output_index_t == at::kLong, decision.short_row);
+            topk_select_bf16_split::run_short_row(args, output_index_t == at::kLong, decision.short_row, {num_sm});
             return;
         }
         if (decision.path == topk_select_bf16_dispatch::Path::Split) {
