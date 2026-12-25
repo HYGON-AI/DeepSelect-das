@@ -1,3 +1,4 @@
+#include "cuda_kernels/v3/topk_select.cuh"
 #include "cuda_kernels/v3/split_topk.h"
 #include "cuda_kernels/v3/split_comm.cuh"
 #include "cuda_kernels/config.h"
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace topk_select_bf16_split {
 
@@ -64,20 +66,15 @@ static bool extended_batch(const TopkSelectArgs& args) {
            args.batch_size > 16 && args.batch_size <= 64;
 }
 
-static uint32_t inf_parts(const TopkSelectArgs& args) {
+static uint32_t inf_parts(const TopkSelectArgs& args, DispatchContext ctx) {
     if (extended_batch(args))
         return 2;
     if (args.batch_size == 0 || args.batch_size > 16 ||
         args.vocab_size < std::max(65536u, 32u * args.topk))
         return 1;
-    int device = 0;
-    int multiprocessors = 0;
-    check_hip(hipGetDevice(&device), "query inf parts device");
-    check_hip(hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, device),
-              "query inf parts multiprocessors");
     const uint32_t part_size = args.topk <= 1024 ? 4096 : 4 * args.topk;
     uint32_t parts = std::min(MAX_PARTS, std::min((args.vocab_size + part_size - 1) / part_size,
-                              std::max(1u, uint32_t(multiprocessors) / args.batch_size)));
+                              std::max(1u, ctx.cu / args.batch_size)));
     if (args.sorted_index && args.topk >= 256 && args.topk <= 1024 && args.vocab_size <= 262144 &&
         (args.vocab_size <= 131072 || args.topk == 1024)) {
         const uint32_t target_length = args.topk == 1024 && args.vocab_size > 131072 ? 32768 : 16384;
@@ -86,7 +83,9 @@ static uint32_t inf_parts(const TopkSelectArgs& args) {
     return parts;
 }
 
-Options options_from_environment(const TopkSelectArgs& args) {
+static bool fused_reduction(const TopkSelectArgs& args, const Options& options);
+
+Options options_from_environment(const TopkSelectArgs& args, DispatchContext ctx) {
     Options options;
     const char* mode = std::getenv("DEEP_SELECT_SPLIT_MODE");
     if (!mode || std::strcmp(mode, "off") == 0)
@@ -119,7 +118,15 @@ Options options_from_environment(const TopkSelectArgs& args) {
     } else if (std::strcmp(parts, "inf") == 0) {
         if (!extended_histogram(options.mode))
             throw std::invalid_argument("inf parts require global_histogram or global_both");
-        options.parts = inf_parts(args);
+        options.parts = inf_parts(args, ctx);
+        if (!args.end_ptr && !args.return_value) {
+            const bool fused = fused_reduction(args, options);
+            if (args.topk == 512 && fused)
+                options.parts = ctx.fixed_parts(args.vocab_size, args.sorted_index, options.parts);
+            else if (options.mode == Mode::GlobalHistogram)
+                options.parts = ctx.large_fixed_parts(args.batch_size, args.vocab_size, args.topk,
+                                                      args.sorted_index, fused, options.parts);
+        }
     } else {
         char* end = nullptr;
         const unsigned long parsed = std::strtoul(parts, &end, 10);
@@ -159,9 +166,14 @@ static bool fused_reduction(const TopkSelectArgs& args, const Options& options) 
          (args.batch_size <= 3 && args.topk <= 64));
 }
 
+// Two 256-bin histograms and four metadata words per partition.
+constexpr uint32_t PREFIX_WORDS = 2 * 256 + 4;
+
 size_t workspace_bytes(const TopkSelectArgs& args, const Options& options) {
     if (args.topk == 1 && extended_histogram(options.mode))
         return size_t(args.batch_size) * options.parts * sizeof(uint64_t);
+    if (options.mode == Mode::PrefixRadix)
+        return options.parts == 1 ? 0 : size_t(args.batch_size) * options.parts * PREFIX_WORDS * sizeof(uint32_t);
     if (options.mode == Mode::EndPartitions || fused_reduction(args, options))
         return size_t(args.batch_size) * (ROW_WORDS * sizeof(uint32_t) + options.parts * args.topk * sizeof(uint64_t));
     const size_t metadata = uses_gds(options.mode) ? 0 : args.batch_size * ROW_WORDS * sizeof(uint32_t);
@@ -539,16 +551,8 @@ __global__ void end_dense_row(TopkSelectArgs args, bool index64) {
         write_nan(args, index64, row);
 }
 
-static void launch_cached_short_row(const TopkSelectArgs& args, bool index64) {
-    bool compact_cache = false;
-    if (args.vocab_size <= 8192) {
-        int device = 0;
-        int multiprocessors = 0;
-        check_hip(hipGetDevice(&device), "query dense cache device");
-        check_hip(hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, device),
-                  "query dense cache multiprocessors");
-        compact_cache = args.batch_size > uint32_t(multiprocessors);
-    }
+static void launch_cached_short_row(const TopkSelectArgs& args, bool index64, DispatchContext ctx) {
+    const bool compact_cache = ctx.compact(args.batch_size, args.vocab_size);
     if (args.end_ptr) {
         if (compact_cache && args.vocab_size <= 4096)
             end_dense_row<true, 4096><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
@@ -601,19 +605,21 @@ __global__ void small_parts(TopkSelectArgs args, uint32_t parts, uint32_t* globa
         candidates[uint64_t(blockIdx.x) * args.topk + threadIdx.x] = storage.pairs[threadIdx.x];
 }
 
-ShortRowPath select_short_row(const TopkSelectArgs& args) {
+ShortRowPath select_short_row(const TopkSelectArgs& args, DispatchContext ctx) {
     if (!args.batch_size || args.vocab_size <= args.topk || args.begin_ptr || args.end_ptr || args.sorted_value)
         return ShortRowPath::None;
     const char* enable = std::getenv("DEEP_SELECT_DENSE_SHORT_ROWS");
     if (enable && std::strcmp(enable, "0") == 0)
         return ShortRowPath::None;
+    // The 64/128 cutoffs below protect short-row reuse, even on smaller
+    // devices. The one-block-per-CU scheduling test uses the actual count.
     if (args.topk == 1 &&
         (args.vocab_size <= DENSE_ROW_LIMIT ||
          (args.batch_size > 16 &&
           (args.vocab_size <= 65536 || (reinterpret_cast<uintptr_t>(args.input) & 15u) == 0)))) {
         return ShortRowPath::Top1;
     } else if (args.vocab_size >= 15360 && args.vocab_size <= DENSE_ROW_LIMIT &&
-               args.batch_size > 64 && args.batch_size <= 72 &&
+               args.batch_size > 64 && args.batch_size <= ctx.cu &&
                args.topk > 32 && args.topk <= 128 && args.sorted_index) {
         return ShortRowPath::CachedDense;
     } else if (args.vocab_size <= DENSE_ROW_LIMIT && args.topk > 32 && args.topk <= 128 &&
@@ -634,7 +640,7 @@ ShortRowPath select_short_row(const TopkSelectArgs& args) {
     }
 }
 
-void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path) {
+void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path, DispatchContext ctx) {
     switch (path) {
         case ShortRowPath::Top1:
             if (args.end_ptr)
@@ -643,7 +649,7 @@ void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path) 
                 select_top1<true><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64, 1, nullptr);
             break;
         case ShortRowPath::CachedDense:
-            launch_cached_short_row(args, index64);
+            launch_cached_short_row(args, index64, ctx);
             break;
         case ShortRowPath::Small:
             small_row<<<args.batch_size, 128, 0, args.stream>>>(args, index64);
@@ -660,11 +666,11 @@ void run_short_row(const TopkSelectArgs& args, bool index64, ShortRowPath path) 
     check_hip(hipGetLastError(), "launch dense short row");
 }
 
-bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64) {
-    const auto path = select_short_row(args);
+bool try_run_dense_short_row(const TopkSelectArgs& args, bool index64, DispatchContext ctx) {
+    const auto path = select_short_row(args, ctx);
     if (path == ShortRowPath::None)
         return false;
-    run_short_row(args, index64, path);
+    run_short_row(args, index64, path, ctx);
     return true;
 }
 
@@ -803,8 +809,14 @@ __device__ __forceinline__ void write_natural_candidates(const TopkSelectArgs& a
     }
 }
 
-__device__ __forceinline__ uint32_t partition_span(uint32_t length, uint32_t parts) {
-    return ku::ceil_div(length, parts * 512u) * 512u;
+__device__ __forceinline__ uint32_t partition_span(uint32_t length, uint32_t parts, uint32_t k) {
+    // Both passes read the current row bound. Unused blocks clear their
+    // metadata and the merge skips all of their candidate slots.
+    if (parts > 4 && length <= 16384)
+        parts = 4;
+    // Every non-final live partition must contribute exactly K entries.
+    // The final partition contributes min(K, remainder), with no gap.
+    return max(k, ku::ceil_div(length, parts * 512u) * 512u);
 }
 
 template<bool HasEnd>
@@ -813,7 +825,7 @@ __global__ void dense_parts(TopkSelectArgs args, uint32_t parts, bool index64,
     const uint32_t row = blockIdx.x / parts;
     const uint32_t part = blockIdx.x % parts;
     const uint32_t length = HasEnd ? __ldg(args.end_ptr + row) : args.vocab_size;
-    const uint32_t span = partition_span(length, parts);
+    const uint32_t span = partition_span(length, parts, args.topk);
     const uint32_t begin = min(length, span * part);
     const uint32_t end = min(length, begin + span);
     auto* output = candidates + uint64_t(blockIdx.x) * args.topk;
@@ -831,6 +843,92 @@ __global__ void dense_parts(TopkSelectArgs args, uint32_t parts, bool index64,
     }
     if (threadIdx.x == 0)
         global[uint64_t(row) * ROW_WORDS + part] = have_nan;
+}
+
+// Top512, N <= 65536 and at most 8 partitions. Every lane caches its
+// candidates once. The low 16 bits hold the original column, including 65535.
+// The histogram storage doubles as a scan buffer once the pivot is known.
+template<int Items>
+__device__ __forceinline__ void merge_end_512(const TopkSelectArgs& args, bool index64, uint32_t row,
+                                               const uint64_t* input, uint32_t count,
+                                               FusedReductionStorage<512>& storage) {
+    const uint32_t tid = threadIdx.x;
+    uint32_t cached[Items];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const uint32_t pos = tid + i * THREADS;
+        const uint64_t pair = pos < count ? input[pos] : 0;
+        cached[i] = (pair_key(pair) << 16) | (uint32_t(pair) & 65535u);
+    }
+    auto* bins = storage.bins[tid / 64];
+    uint32_t pivot = 0, quota = 512;
+    #pragma unroll
+    for (int shift = 8; shift >= 0; shift -= 8) {
+        for (auto& histogram : storage.bins)
+            histogram[tid] = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            uint32_t score = cached[i] >> 16;
+            if (tid + i * THREADS < count && (shift || (score >> 8) == (pivot >> 8)))
+                atomicAdd(bins + ((score >> shift) & 255), 1u);
+        }
+        __syncthreads();
+        select_histogram_bin(storage, quota);
+        pivot |= storage.selected_bin << shift;
+        quota = storage.quota;
+        __syncthreads();
+    }
+
+    // Prefix over up to 64 consecutive waves in logical column order.
+    // Both counts fit in 16 bits, so they can share one integer scan.
+    const unsigned lane = tid % 64, wave = tid / 64;
+    auto* prefix = storage.bins[0];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        bool valid = tid + i * THREADS < count;
+        auto higher = __ballot(valid && (cached[i] >> 16) > pivot);
+        auto equal = __ballot(valid && (cached[i] >> 16) == pivot);
+        if (lane == 0)
+            prefix[i * 4 + wave] = (unsigned(__popcll(higher)) << 16) | unsigned(__popcll(equal));
+    }
+    __syncthreads();
+    if (wave == 0) {
+        unsigned size = lane < Items * 4 ? prefix[lane] : 0;
+        unsigned sum = size;
+        #pragma unroll
+        for (int step = 1; step < 64; step *= 2) {
+            unsigned other = __shfl_up(sum, step, 64);
+            if (lane >= step)
+                sum += other;
+        }
+        prefix[lane] = sum - size;
+    }
+    __syncthreads();
+    const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        bool valid = tid + i * THREADS < count;
+        const bool high = valid && (cached[i] >> 16) > pivot;
+        const bool same = valid && (cached[i] >> 16) == pivot;
+        const auto higher = __ballot(high);
+        const auto equal = __ballot(same);
+        uint32_t h = __builtin_amdgcn_mbcnt_lo(unsigned(higher), 0);
+        h = __builtin_amdgcn_mbcnt_hi(unsigned(higher >> 32), h);
+        uint32_t e = __builtin_amdgcn_mbcnt_lo(unsigned(equal), 0);
+        e = __builtin_amdgcn_mbcnt_hi(unsigned(equal >> 32), e);
+        const uint32_t before = prefix[i * 4 + wave];
+        e += before & 65535;
+        if (high || (same && e < quota)) {
+            const uint64_t dst = uint64_t(row) * args.stride_output_index_batch +
+                                 (before >> 16) + h + min(quota, e);
+            const int64_t col = int64_t(cached[i] & 65535) + offset;
+            if (index64)
+                static_cast<int64_t*>(args.output_index)[dst] = col;
+            else
+                static_cast<int32_t*>(args.output_index)[dst] = int32_t(col);
+        }
+    }
 }
 
 template<uint32_t MAX_TOPK, bool DENSE, bool PRESELECTED = false, bool HasEnd = false>
@@ -853,7 +951,7 @@ __global__ void scan_and_reduce(const TopkSelectArgs args, uint32_t parts, bool 
                 topk_select_bf16_end::copy_row<int32_t>(args, row, length);
             return;
         }
-        const uint32_t span = partition_span(length, parts);
+        const uint32_t span = partition_span(length, parts, args.topk);
         prefix_count = length / span * args.topk + min(length % span, args.topk);
     }
     if constexpr (PRESELECTED) {
@@ -896,6 +994,15 @@ __global__ void scan_and_reduce(const TopkSelectArgs args, uint32_t parts, bool 
     }
     const uint64_t* input = candidates + uint64_t(row) * parts * args.topk;
     const uint32_t count = HasEnd ? prefix_count : parts * args.topk;
+    if constexpr (HasEnd) {
+        if (args.topk == 512 && parts <= 8 && args.vocab_size <= 65536 && !args.return_value) {
+            if (count <= 2048)
+                merge_end_512<8>(args, index64, row, input, count, storage);
+            else
+                merge_end_512<16>(args, index64, row, input, count, storage);
+            return;
+        }
+    }
     auto* bins = storage.bins[threadIdx.x / 64];
     for (auto& histogram : storage.bins)
         histogram[threadIdx.x] = 0;
@@ -1311,13 +1418,571 @@ static void launch_partitions(const TopkSelectArgs& args, uint32_t parts, bool i
     dense_parts<HasEnd><<<args.batch_size * parts, THREADS, 0, args.stream>>>(
         args, parts, index64, global, candidates);
     check_hip(hipGetLastError(), "scan dense partitions");
+    // This preselected dense merge uses only the histogram and scratch.
+    // Even for K > 512 it streams results directly, without staging K indices.
     scan_and_reduce<512, true, true, HasEnd><<<args.batch_size, THREADS,
                                                sizeof(FusedReductionStorage<512>), args.stream>>>(
         args, parts, index64, global, candidates);
     check_hip(hipGetLastError(), "merge dense partitions");
 }
 
+struct LocalRadix {
+    uint32_t bins[4][257];
+    uint32_t scratch[4];
+    uint32_t selected_bin, quota;
+};
+
+// Two adjacent bins share a word. Even the sum over all replicas is
+// <= 20480, so the low counter cannot carry into the high counter.
+struct RowBins {
+    uint32_t bins[16][129];
+    uint32_t scratch[4];
+    uint32_t selected_bin, quota;
+};
+
+template<typename Storage>
+__device__ __forceinline__ void row_bin(Storage& sm, uint32_t rank) {
+    const uint32_t bin = 255 - threadIdx.x;
+    uint32_t count = 0;
+    #pragma unroll
+    for (auto& h : sm.bins) count += h[std::is_same_v<Storage, RowBins> ? bin/2 : bin];
+    if constexpr (std::is_same_v<Storage, RowBins>)
+        count = (count >> (16 * (bin & 1))) & 65535;
+    const uint32_t above = block_prefix(count, sm.scratch);
+    if (above < rank && rank <= above + count) {
+        sm.selected_bin = bin;
+        sm.quota = rank - above;
+    }
+    __syncthreads();
+}
+
+// Cache the actual prefix as packed BF16 values. Each load covers four
+// consecutive columns. Neighboring threads issue adjacent 8-byte loads.
+template<int Groups, typename Storage>
+__device__ __forceinline__ void cached_select(const TopkSelectArgs& args, bool index64, uint32_t row,
+                                              uint32_t n, Storage& sm) {
+    const uint32_t tid = threadIdx.x;
+    const auto* x = static_cast<const uint16_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+    uint64_t packed[Groups];
+    #pragma unroll
+    for (int i = 0; i < Groups; ++i) {
+        const uint32_t start = (i * THREADS + tid) * 4;
+        packed[i] = start + 4 <= n ? *reinterpret_cast<const uint64_t*>(x + start) : 0;
+    }
+    if constexpr (std::is_same_v<Storage, RowBins>) {
+        #pragma unroll
+        for (int i=0; i<8; ++i) sm.bins[2*i+tid/128][tid%128]=0;
+    } else for (auto& h : sm.bins) h[tid] = 0;
+    __syncthreads();
+    auto* bins = sm.bins[tid & (sizeof(sm.bins) / sizeof(sm.bins[0]) - 1)];
+    bool nan = false;
+    #pragma unroll
+    for (int i = 0; i < Groups; ++i) {
+        const uint32_t start = (i * THREADS + tid) * 4;
+        uint64_t v = packed[i];
+        if (start < n && start + 4 > n) {
+            #pragma unroll
+            for (int j = 0; j < 3; ++j)
+                if (start + j < n) v |= uint64_t(x[start + j]) << (16 * j);
+        }
+        uint64_t keys = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t raw = v >> (16 * j);
+            nan |= (raw & 0x7fff) > 0x7f80;
+            const uint32_t key = start + j < n ? topk_select_common::distort(raw) : 0;
+            keys |= uint64_t(key) << (16 * j);
+            // Padding key zero is below every finite value and both infinities.
+            if constexpr (std::is_same_v<Storage, RowBins>)
+                atomicAdd(bins + (key >> 9), 1u << ((key >> 4) & 16));
+            else atomicAdd(bins + (key >> 8), 1u);
+        }
+        packed[i] = keys;
+    }
+    if (__syncthreads_or(nan)) {
+        write_nan(args, index64, row);
+        return;
+    }
+    row_bin(sm, 512);
+    const uint32_t high = sm.selected_bin;
+    const uint32_t need = sm.quota;
+    if constexpr (std::is_same_v<Storage, RowBins>) {
+        #pragma unroll
+        for (int i=0; i<8; ++i) sm.bins[2*i+tid/128][tid%128]=0;
+    } else for (auto& h : sm.bins) h[tid] = 0;
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < Groups * 4; ++i) {
+        const uint16_t key = packed[i / 4] >> (16 * (i % 4));
+        if ((key >> 8) == high) {
+            if constexpr (std::is_same_v<Storage, RowBins>)
+                atomicAdd(bins + ((key & 255) >> 1), 1u << ((key & 1) * 16));
+            else atomicAdd(bins + (key & 255), 1u);
+        }
+    }
+    __syncthreads();
+    row_bin(sm, need);
+    const uint32_t pivot = (high << 8) | sm.selected_bin;
+    uint32_t quota = sm.quota, written = 0;
+    // The API does not impose a position order among equal scores.
+    #pragma unroll
+    for (int tile = 0; tile < Groups; tile += 16) {
+        uint64_t gt = 0, eq = 0;
+        #pragma unroll
+        for (int j = 0; j < 64; ++j) {
+            if (tile + j / 4 < Groups) {
+                const uint16_t key = packed[tile + j / 4] >> (16 * (j % 4));
+                gt |= uint64_t(key > pivot) << j;
+                eq |= uint64_t(key == pivot) << j;
+            }
+        }
+        uint32_t total;
+        const uint32_t pre = block_prefix((__popcll(gt) << 16) | __popcll(eq), sm.scratch, &total);
+        const uint32_t used = min(quota, pre & 65535u);
+        uint32_t output = written + (pre >> 16) + used;
+        for (uint32_t j = used; eq && j < quota; ++j) {
+            gt |= eq & -eq;
+            eq &= eq - 1;
+        }
+        for (; gt; gt &= gt - 1) {
+            const uint32_t i = __builtin_ctzll(gt);
+            write_result(args, index64, row, output++, ((tile + i / 4) * THREADS + tid) * 4 + i % 4);
+        }
+        const uint32_t taken = min(quota, total & 65535u);
+        written += (total >> 16) + taken;
+        quota -= taken;
+    }
+}
+
+// This path only handles unsorted index outputs with K exactly 512.
+template<typename Index>
+__device__ __forceinline__ void copy_prefix(const TopkSelectArgs& args, uint32_t row, uint32_t n) {
+    const int64_t base = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+    auto* dst = static_cast<Index*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t col = j * THREADS + threadIdx.x;
+        dst[col] = col < n ? Index(base + col) : Index(args.idx_oob_fill_value);
+    }
+}
+
+template<int Limit>
+__global__ __launch_bounds__(256, 2) void local_radix(TopkSelectArgs args, bool index64) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t n = __ldg(args.end_ptr + row);
+    if (n > Limit) return;
+    if (n <= 512) {
+        if (index64) copy_prefix<int64_t>(args, row, n);
+        else copy_prefix<int32_t>(args, row, n);
+        return;
+    }
+    __shared__ RowBins sm;
+    if (n <= 1024) cached_select<1>(args, index64, row, n, sm);
+    else if (n <= 2048) cached_select<2>(args, index64, row, n, sm);
+    else if (n <= 4096) cached_select<4>(args, index64, row, n, sm);
+    else if (n <= 10240) cached_select<10>(args, index64, row, n, sm);
+    else if (n <= 16384) cached_select<16>(args, index64, row, n, sm);
+    else if constexpr (Limit > 16384) cached_select<20>(args, index64, row, n, sm);
+}
+
+template<typename Index>
+using FullRow = topk_select_bf16_normal::TopkSelectKernelBF16Normal<
+    TopkSelectConfig<nv_bfloat16, Index, false, false, false, 512, 256, 8, 2048, 2048, 2>>;
+
+// The sampled histogram and the exact column list occupy the same LDS
+// at disjoint times. No extra per-row workspace or host copy of end.
+struct FilterBins {
+    uint32_t bins[8][257];
+    uint32_t scratch[4];
+    uint32_t selected_bin, quota;
+};
+// A sampled pivot is only a filter. Exhaustively count strict and equal
+// candidates, and reject the filter before writing output if the rank is unsafe.
+struct CandidateList {
+    uint32_t col[2048];
+    uint32_t gt, eq;
+};
+static_assert(sizeof(CandidateList) <= sizeof(FilterBins));
+static_assert(sizeof(FilterBins) <= sizeof(RowBins));
+
+template<int Samples>
+__device__ __forceinline__ bool try_filter(const TopkSelectArgs& args, bool index64,
+                                           uint32_t row, uint32_t n, FilterBins& sm) {
+    const uint32_t t = threadIdx.x;
+    const auto* x = static_cast<const uint16_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+    auto* bins = sm.bins[t & 7];
+    static_assert(Samples == 4096);
+    // Keep at least one sample per 16 valid columns. The largest possible
+    // product is (16384 - 1) * 262144, within unsigned 32-bit range.
+    const uint32_t rounds = n <= 65536 ? 1u : n <= 131072 ? 2u : 4u;
+    const uint32_t size_shift = rounds == 1 ? 12 : rounds == 2 ? 13 : 14;
+    const uint32_t span = n >> size_shift;
+    // Jitter within each stratum to avoid sampling periodic positions.
+    // The final stratum is bounded by n even for a non-integral stride.
+    auto sample_index = [&](uint32_t i) {
+        uint32_t offset = (((i * 2654435769u) >> 16) * span) >> 16;
+        return ((i * n) >> size_shift) + offset;
+    };
+    for (auto& h : sm.bins) h[t] = 0;
+    __syncthreads();
+    for (uint32_t r = 0; r < rounds; ++r) {
+        uint16_t sample[16];
+        #pragma unroll
+        for (uint32_t j = 0; j < 16; ++j)
+            sample[j] = topk_select_common::distort(x[sample_index((j * THREADS + t) * rounds + r)]);
+        #pragma unroll
+        for (uint16_t k : sample) atomicAdd(bins + (k >> 8), 1u);
+    }
+    __syncthreads();
+    row_bin(sm, (rounds * Samples * 920u + n / 2) / n);
+    uint32_t high = sm.selected_bin, rank = sm.quota;
+    for (auto& h : sm.bins) h[t] = 0;
+    __syncthreads();
+    for (uint32_t r = 0; r < rounds; ++r) {
+        uint16_t sample[16];
+        #pragma unroll
+        for (uint32_t j = 0; j < 16; ++j)
+            sample[j] = topk_select_common::distort(x[sample_index((j * THREADS + t) * rounds + r)]);
+        #pragma unroll
+        for (uint16_t k : sample)
+            if ((k >> 8) == high) atomicAdd(bins + (k & 255), 1u);
+    }
+    __syncthreads();
+    row_bin(sm, rank);
+    const uint32_t cut = (high << 8) | sm.selected_bin;
+    __syncthreads();
+    auto& list = *reinterpret_cast<CandidateList*>(&sm);
+    if (!t) list.gt = list.eq = 0;
+    __syncthreads();
+    bool nan = false;
+    // The regular tiles have no partially valid vector loads.
+    for (uint32_t tile = 0; tile < n; tile += 16 * THREADS) {
+        const bool tail = tile + 16 * THREADS > n;
+        uint64_t vals[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t pos = tile + 4 * (t + THREADS * j);
+            vals[j] = !tail || pos + 4 <= n ? *reinterpret_cast<const uint64_t*>(x + pos) : 0;
+        }
+        uint32_t gt = 0, eq = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t pos = tile + 4 * (t + THREADS * j);
+            uint64_t bits = vals[j];
+            if (tail && pos < n && pos + 4 > n) {
+                #pragma unroll
+                for (int i = 0; i < 3; ++i)
+                    if (pos + i < n) bits |= uint64_t(x[pos + i]) << (16 * i);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint16_t raw = bits >> (16 * i);
+                nan |= (raw & 0x7fff) > 0x7f80;
+                const uint32_t k = topk_select_common::distort(raw);
+                gt |= uint32_t((!tail || pos + i < n) && k > cut) << (4 * j + i);
+                eq |= uint32_t((!tail || pos + i < n) && k == cut) << (4 * j + i);
+            }
+        }
+        if (gt) {
+            uint32_t p = atomicAdd(&list.gt, __popc(gt));
+            for (; gt && p < 1536; gt &= gt - 1) {
+                uint32_t i = __builtin_ctz(gt);
+                list.col[p++] = tile + 4 * (t + THREADS * (i / 4)) + i % 4;
+            }
+        }
+        if (eq) {
+            uint32_t p = atomicAdd(&list.eq, __popc(eq));
+            for (; eq && p < 512; eq &= eq - 1) {
+                uint32_t i = __builtin_ctz(eq);
+                list.col[1536 + p++] = tile + 4 * (t + THREADS * (i / 4)) + i % 4;
+            }
+        }
+    }
+    if (__syncthreads_or(nan)) {
+        write_nan(args, index64, row);
+        return true;
+    }
+    // The list stores all strict winners up to capacity and up to 512
+    // exact ties. Re-read only the strict candidates if there are too many
+    // for direct output. Otherwise the equal group fills the remaining slots.
+    const uint32_t size = list.gt;
+    if (size > 1536 || size + list.eq < 512) return false;
+    if (size <= 512) {
+        for (uint32_t i = t; i < 512; i += THREADS)
+            write_result(args, index64, row, i,list.col[i < size ? i : 1536 + i - size]);
+        return true;
+    }
+    uint32_t col[6];
+    uint16_t keys[6];
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const uint32_t p = t + THREADS * j;
+        col[j] = p < size ? list.col[p] : 0;
+        keys[j] = p < size ? topk_select_common::distort(x[col[j]]) : 0;
+    }
+    __syncthreads();
+    for (auto& h : sm.bins) h[t] = 0;
+    __syncthreads();
+    #pragma unroll
+    for (uint16_t k : keys) atomicAdd(bins + (k >> 8), 1u);
+    __syncthreads();
+    row_bin(sm,512);
+    high = sm.selected_bin;
+    rank = sm.quota;
+    for (auto& h : sm.bins) h[t] = 0;
+    __syncthreads();
+    #pragma unroll
+    for (uint16_t k : keys)
+        if ((k >> 8) == high) atomicAdd(bins + (k & 255), 1u);
+    __syncthreads();
+    row_bin(sm,rank);
+    const uint32_t pivot = (high << 8) | sm.selected_bin;
+    uint32_t gt = 0, eq = 0;
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        gt += keys[j] > pivot;
+        eq += keys[j] == pivot;
+    }
+    const uint32_t pre = block_prefix((gt << 16) | eq, sm.scratch);
+    uint32_t used = min(sm.quota, pre & 65535u), dest = (pre >> 16) + used;
+    #pragma unroll
+    for (int j = 0; j < 6; ++j)
+        if (keys[j] > pivot || (keys[j] == pivot && used++ < sm.quota))
+            write_result(args, index64, row, dest++,col[j]);
+    return true;
+}
+
+template<typename Index>
+__global__ __launch_bounds__(256, 2) void adaptive_row(TopkSelectArgs args) {
+    constexpr bool index64 = sizeof(Index) == 8;
+    const uint32_t row = blockIdx.x;
+    const uint32_t n = __ldg(args.end_ptr + row);
+    if (n <= 512) {
+        copy_prefix<Index>(args, row, n);
+        return;
+    }
+    extern __shared__ CUTE_ALIGNAS(1024) char row_memory[];
+    static_assert(sizeof(RowBins) >= sizeof(typename FullRow<Index>::SharedMemoryPlan));
+    RowBins& sm = *reinterpret_cast<RowBins*>(row_memory);
+    if (n > 17408) {
+        if (!try_filter<4096>(args, index64, row, n,*reinterpret_cast<FilterBins*>(row_memory))) {
+            __syncthreads();
+            FullRow<Index>::topk_select_kernel_devfunc(args);
+        }
+        return;
+    }
+    if (n <= 1024) cached_select<1>(args, index64, row, n, sm);
+    else if (n <= 2048) cached_select<2>(args, index64, row, n, sm);
+    else if (n <= 4096) cached_select<4>(args, index64, row, n, sm);
+    else if (n <= 9216) cached_select<9>(args, index64, row, n, sm);
+    else if (n <= 12288) cached_select<12>(args, index64, row, n, sm);
+    else if (n <= 16384) cached_select<16>(args, index64, row, n, sm);
+    else cached_select<17>(args, index64, row, n, sm);
+}
+
+template<int Limit>
+static void launch_local(const TopkSelectArgs& args, bool index64) {
+    if (args.vocab_size <= Limit)
+        local_radix<Limit><<<args.batch_size, THREADS, 0, args.stream>>>(args, index64);
+    else if (index64)
+        adaptive_row<int64_t><<<args.batch_size, THREADS, sizeof(RowBins), args.stream>>>(args);
+    else
+        adaptive_row<int32_t><<<args.batch_size, THREADS, sizeof(RowBins), args.stream>>>(args);
+    check_hip(hipGetLastError(), "adaptive row selection");
+}
+
+// Both digit passes use the same storage as the one-CTA short prefix.
+struct RadixRow : LocalRadix {
+    uint32_t higher_before, same_before;
+};
+template<int Step, int Parts>
+__global__ void prefix_radix(TopkSelectArgs args, bool index64, uint32_t* workspace) {
+    static_assert(Parts >= 2 && Parts <= 32);
+    // Interleave medium batches during the first pass so one active CTA
+    // per short prefix is not concentrated on every Nth CU.
+    const bool interleave = Step == 0 && Parts <= 8;
+    const uint32_t row = interleave ? blockIdx.x % args.batch_size : blockIdx.x / Parts;
+    const uint32_t part = interleave ? blockIdx.x / args.batch_size : blockIdx.x % Parts;
+    const uint32_t n = __ldg(args.end_ptr + row);
+    __shared__ RadixRow sm;
+    if (n <= 2048) {
+        if constexpr (Step == 0) {
+            if (n <= 512) {
+                // Two independent 256-index stores. No score or workspace read.
+                if (part < 2) {
+                    const uint32_t col = part * THREADS + threadIdx.x;
+                    const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+                    const int64_t idx = col < n ? int64_t(col) + offset : int64_t(args.idx_oob_fill_value);
+                    const uint64_t pos = uint64_t(row) * args.stride_output_index_batch + col;
+                    if (index64) static_cast<int64_t*>(args.output_index)[pos] = idx;
+                    else static_cast<int32_t*>(args.output_index)[pos] = int32_t(idx);
+                }
+            } else if (!part) {
+                if (n <= 1024) cached_select<1>(args, index64, row, n, sm);
+                else cached_select<2>(args, index64, row, n, sm);
+            }
+        }
+        return;
+    }
+    // Prefix rows need fewer active CTAs. Both the writers and the
+    // readers use the current bound, so skipped slots need no clearing.
+    const uint32_t active = n <= 8192 && Parts > 8 ? 8u : Parts;
+    if (part >= active) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t span = (active == 8 ? ku::ceil_div(n, 64u) : ku::ceil_div(n, Parts * 8u)) * 8u;
+    const uint32_t begin = min(n, span * part);
+    const uint32_t len = min(span, n - begin);
+    const auto* input = static_cast<const uint16_t*>(args.input) + row * args.stride_input_batch + begin;
+    auto* high = workspace + uint64_t(row) * Parts * PREFIX_WORDS;
+    auto* low = high + Parts * 256;
+    auto* meta = low + Parts * 256 + part * 4;
+    uint32_t pivot = 0, quota = 512, written = 0;
+    if constexpr (Step == 2) {
+        pivot = meta[0];
+        if (pivot == 65536) {
+            if (!part) write_nan(args, index64, row);
+            return;
+        }
+        quota = meta[1];
+        written = meta[2];
+    }
+    if constexpr (Step != 0) {
+        const uint32_t bin = 255 - tid;
+        auto* src = Step == 1 ? high : low;
+        uint32_t count = 0, before = 0;
+        // Also scan the histogram of all earlier partitions. At the
+        // pivot its exclusive prefix counts their strictly greater keys.
+        #pragma unroll
+        for (uint32_t p = 0; p < (Parts < 8 ? Parts : 8); ++p) {
+            const uint32_t c = src[p * 256 + bin];
+            count += c;
+            before += p < part ? c : 0;
+        }
+        if (active > 8) {
+            #pragma unroll
+            for (uint32_t p = 8; p < Parts; ++p) {
+                const uint32_t c = src[p * 256 + bin];
+                count += c;
+                before += p < part ? c : 0;
+            }
+        }
+        const uint32_t above = block_prefix(count, sm.scratch);
+        const uint32_t prev = block_prefix(before, sm.scratch);
+        if (above < quota && above + count >= quota) {
+            // Each NaN flag adds 2^20 to bin 255, more than the row
+            // bound. Even 32 flagged partitions fit in uint32_t.
+            sm.selected_bin = (Step == 1 && count >= (1u << 20)) ? 256 : bin;
+            sm.quota = quota - above;
+            sm.higher_before = prev;
+            sm.same_before = before;
+        }
+        __syncthreads();
+        pivot |= sm.selected_bin << (Step == 1 ? 8 : 0);
+        quota = sm.quota;
+        written += sm.higher_before;
+        if constexpr (Step == 1) {
+            if (!tid) {
+                meta[0] = pivot;
+                meta[1] = quota;
+                meta[2] = written;
+            }
+            if (pivot == 65536) return;
+        } else {
+            const uint32_t used = min(quota, sm.same_before);
+            written += used;
+            quota -= used;
+        }
+    }
+    if constexpr (Step != 2) {
+        for (auto& h : sm.bins) h[tid] = 0;
+        __syncthreads();
+        auto* bins = sm.bins[tid & 3];
+        bool nan = false;
+        for (uint32_t base = tid * 4; base < len; base += THREADS * 4) {
+            uint64_t bits = 0;
+            if (base + 4 <= len) bits = *reinterpret_cast<const uint64_t*>(input + base);
+            else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (base + j < len) bits |= uint64_t(input[base + j]) << (16 * j);
+            }
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint16_t raw = bits >> (16 * j);
+                const uint32_t key = topk_select_common::distort(raw);
+                if (base + j < len) {
+                    if constexpr (Step == 0) {
+                        nan |= (raw & 0x7fff) > 0x7f80;
+                        atomicAdd(bins + (key >> 8), 1u);
+                    } else if ((key & 0xff00) == pivot) {
+                        atomicAdd(bins + (key & 255), 1u);
+                    }
+                }
+            }
+        }
+        const bool invalid = __syncthreads_or(nan);
+        const uint32_t total = sm.bins[0][tid] + sm.bins[1][tid] + sm.bins[2][tid] + sm.bins[3][tid];
+        (Step == 0 ? high : low)[part * 256 + tid] = total + ((invalid && tid == 255) ? 1u << 20 : 0);
+    } else {
+        const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+        // The smallest valid key is distorted -inf (127). Zero
+        // therefore cannot win, even for a partial last tile.
+        for (uint32_t tile = 0; tile < len; tile += THREADS * 16) {
+            const uint32_t base = tile + tid * 16;
+            uint32_t gt = 0, eq = 0;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t key = base + j < len ? topk_select_common::distort(input[base + j]) : 0;
+                gt |= uint32_t(key > pivot) << j;
+                eq |= uint32_t(key == pivot) << j;
+            }
+            uint32_t total;
+            const uint32_t pre = block_prefix((__popc(gt) << 16) | __popc(eq), sm.scratch, &total);
+            const uint32_t used = min(quota, pre & 65535u);
+            const uint32_t left = quota - used;
+            uint32_t output = written + (pre >> 16) + used;
+            for (uint32_t j = 0, bits = eq; bits && j < left; ++j) {
+                gt |= bits & -bits;
+                bits &= bits - 1;
+            }
+            for (; gt; gt &= gt - 1) {
+                const int64_t col = int64_t(begin + base + (__ffs(gt) - 1)) + offset;
+                const uint64_t dst = uint64_t(row) * args.stride_output_index_batch + output++;
+                if (index64) static_cast<int64_t*>(args.output_index)[dst] = col;
+                else static_cast<int32_t*>(args.output_index)[dst] = int32_t(col);
+            }
+            const uint32_t take = min(quota, total & 65535u);
+            written += (total >> 16) + take;
+            quota -= take;
+        }
+    }
+}
+template<int Parts>
+static void launch_prefix(const TopkSelectArgs& args, bool index64, uint32_t* workspace) {
+    prefix_radix<0, Parts><<<args.batch_size * Parts, THREADS, 0, args.stream>>>(args, index64, workspace);
+    check_hip(hipGetLastError(), "end-aware prefix radix");
+    prefix_radix<1, Parts><<<args.batch_size * Parts, THREADS, 0, args.stream>>>(args, index64, workspace);
+    check_hip(hipGetLastError(), "end-aware prefix radix");
+    prefix_radix<2, Parts><<<args.batch_size * Parts, THREADS, 0, args.stream>>>(args, index64, workspace);
+    check_hip(hipGetLastError(), "end-aware prefix radix");
+}
+
 void run(const TopkSelectArgs& args, const Options& options, bool index64, void* workspace) {
+    if (options.mode == Mode::PrefixRadix) {
+        auto* words = static_cast<uint32_t*>(workspace);
+        if (options.parts == 1) {
+            if (args.vocab_size <= 16384) return launch_local<16384>(args, index64);
+            return launch_local<20480>(args, index64);
+        }
+        switch (options.parts) {
+            case 2: return launch_prefix<2>(args, index64, words);
+            case 4: return launch_prefix<4>(args, index64, words);
+            case 8: return launch_prefix<8>(args, index64, words);
+            case 16: return launch_prefix<16>(args, index64, words);
+            case 32: return launch_prefix<32>(args, index64, words);
+            default: throw std::invalid_argument("unsupported prefix radix partition count");
+        }
+    }
     if (options.mode == Mode::EndPartitions) {
         launch_partitions<true>(args, options.parts, index64, workspace);
         return;

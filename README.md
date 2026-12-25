@@ -80,7 +80,7 @@ DeepSelect allocates aligned output buffers, which may have padding between rows
 
 `DEEP_SELECT_SHORT_ROW_POLICY=auto` is the default. It selects streaming for supported combinations of input dimensions and options, while retaining the existing short-row and ordinary scan paths for other cases. Streaming does not require partitioning to be enabled, and callers do not need to select a kernel explicitly.
 
-For full-length rows, the streaming path requires `begin=None`, `sorted=False`, and supported input dimensions and alignment. On 72-CU devices, the default policy also supports per-row bounds for the index-only cases described below.
+For full-length rows, the streaming path requires `begin=None`, `sorted=False`, and supported input dimensions and alignment. The default policy also supports per-row bounds for the index-only cases described below.
 
 For diagnostics, set `DEEP_SELECT_SHORT_ROW_POLICY=legacy` to disable streaming and send variable-length requests to the ordinary scan. For full-length rows, `streaming` requests streaming wherever its eligibility checks pass. With an `end` tensor, `streaming` follows the same shape rules as `auto`. Leave the policy unset or use `auto` for normal operation.
 
@@ -112,17 +112,47 @@ The host selects a path using the physical shape and call options. Each kernel r
 
 #### Dispatch with per-row bounds
 
-On 72-CU devices, the default short-row policy considers specialized kernels when `return_value=False`, `sorted=False`, and `begin=None`. The input must start at a 16-byte aligned address and meet the row stride requirements above. The eligible range is 1–256 rows and 2,048–65,536 physical columns, with `vocab_size > topk`. The [dispatcher](csrc/cuda_kernels/v3/topk_dispatch.h) checks the exact shape and options.
+The default short-row policy considers specialized kernels when `return_value=False`, `sorted=False`, and `begin=None`. The input must start at a 16-byte aligned address and meet the row stride requirements above. The standard short-row range is 1–256 rows and 2,048–65,536 physical columns, with `vocab_size > topk`. The automatic variable-length Top512 path described below also supports larger batches and widths. Selected partitioned requests for K = 1024, 2048 or 4096 can use up to 262,144 physical columns. The [dispatcher](csrc/cuda_kernels/v3/topk_dispatch.h) checks the exact shape and options.
 
 | Requested K | Eligible paths with `end` | Index order |
 |---|---|---|
 | 1 | Direct maximum | Either setting |
-| 512 | Cached dense, dense, streaming or four partitions | Either setting |
+| 512 | Cached dense, dense, streaming or partitioned selection | Either setting |
+| 1024, 2048, 4096 | Partitioned selection for eligible shapes, plus the existing unordered paths | Either setting for partitioned selection |
 | Other K | Cached dense, dense or streaming for selected shapes | `sorted_index=False` |
 
-The ordinary scan handles all remaining variable-length requests, including calls that return values. For example, with K=512 and 16,384 columns, the default policy selects dense for 192 rows and streaming for 48 rows. For 16 rows it selects streaming by default and four partitions when enabled as described below.
+The ordinary scan handles all remaining variable-length requests, including calls that return values. For example, on 72 CUs with K=512 and 16,384 columns, the default policy selects dense for 192 rows and streaming for 48 rows. For 16 rows it selects streaming by default and eight partitions with the automatic settings below.
 
-For K=512, four partitions require 1–32 rows and 12,289–32,768 columns. With at most 16 rows the upper bound increases to 65,536 columns. Set `DEEP_SELECT_SPLIT_MODE` to `global_histogram` or `global_both` and leave `DEEP_SELECT_SPLIT_PARTS` unset or set it to `auto`, `inf` or `4`. Each partition selects candidates from the valid prefix, then a second kernel merges the candidates. Partitioning is off by default.
+The dispatcher reads the input device's CU count (C) and uses it with the batch size and physical row width to select the path and partition count. All tensors must reside on the same device. No additional Python arguments are required.
+
+Variable-length Top512 supports automatic partitioning with `DEEP_SELECT_SPLIT_MODE=global_histogram` or `global_both` and `DEEP_SELECT_SPLIT_PARTS=auto` (including unset) or `inf`. Partitioning is off unless a split mode is enabled.
+
+For aligned, index-only calls with `end`, no `begin`, no sorting and 16,384–262,144 physical columns, automatic mode uses the following rules. Let M be the number of rows, N the physical row width and C the device CU count.
+
+| First matching condition | Execution |
+|---|---|
+| M ≤ floor(3C/32) and N > 65,536 | 32 partitions |
+| M ≤ floor(3C/16) and N > 32,768 | 16 partitions |
+| M ≤ floor(C/4) | 8 partitions |
+| Larger M | One block per row |
+
+Each graph replay reads the current exclusive end of every row on the GPU. Rows of length at most 512 use direct index output with the requested padding. For multiple partitions, small prefixes use fewer active blocks. With one block per row, physical widths up to 20,480 use a local radix selection. Wider inputs cache prefixes up to 17,408 elements. For longer prefixes, a stratified sample proposes a cutoff. A full scan verifies the number of larger and equal scores. The kernel refines the candidates or falls back to the full selector if they do not cover the required rank or exceed capacity. Sampling cannot change which scores qualify. Indices at tied scores may vary.
+
+Other eligible variable-length Top512 calls use the existing scheduling rules for 12,289–65,536 columns, at most `min(C, 64) // 2` rows (also up to `(C // 8) * 4` rows at widths of 49,152 or more). The scan schedules 4, 6 or 8 partitions per row. For valid prefixes of at most 16,384 elements, up to four partitions contribute candidates. The GPU reads the current lengths on every graph replay. Explicit `4` keeps four partitions and limits rows to `min(C, 64) // 4` above 32,768 columns. Other explicit counts skip the variable-length split path. Partitioning is off by default. Streaming remains available without partitioning. On gfx938 devices with at least eight CUs and a CU count that is not a multiple of eight, Top512 falls back to the ordinary scan for widths of 15,360 or more when the batch exceeds the largest multiple of eight below C.
+
+For larger K, the same automatic settings enable the following additional partitioned paths. They accept at most `C // 2` rows. The dispatcher may further reduce the row limit for long inputs. Unordered requests at smaller widths retain their previous paths. See [cu_policy.h](csrc/cuda_kernels/v3/cu_policy.h) for exact limits.
+
+| K | First eligible width with ordered indices | First eligible width with unordered indices | Scheduled partitions |
+|---|---:|---:|---|
+| 1024 | 16,384 | 32,769 | 4, 6 or 8 |
+| 2048 | 16,384 | 32,769 | 2, 4 or 6 |
+| 4096 | 24,576 | 65,537 | 2, 3 or 4 |
+
+Only nonempty partitions contribute to the merge. The final partial partition can supply fewer than K indices. Both passes use the same partition boundaries. No device-to-host copy of `end` is needed.
+
+For full-length, index-only calls, the automatic short-row policy selects the ordinary ordered kernel for K = 512 with 14,336–16,384 columns when a cached launch would exceed one block per CU. With `global_histogram` and `inf`, K = 1024, 2048 and 4096 now use separate partition limits based on the row width, batch size, CU count and reduction method. Explicit partition counts keep their existing meaning.
+
+For full-length Top512 index-only calls with `inf` and fused reduction, automatic partitioning is capped at 8 parts for 65,536 columns and 16 parts for 131,072 columns with ordered indices. Explicit partition counts are unaffected.
 
 ### Ordering by logical column
 
