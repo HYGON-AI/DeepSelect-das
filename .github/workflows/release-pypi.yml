@@ -75,6 +75,12 @@ jobs:
           export PATH="${DTK_PATH}/llvm/bin:${PATH}"
           DEEP_SELECT_BUILD_TARGET_PLATFORM=HIP python3 setup.py bdist_wheel
 
+      - name: 生成 manylinux wheel
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps dist/*.whl
+          bash .github/scripts/manylinux_repair.sh dist dist-manylinux
+
       - name: 写入 DAS 本地版本
         run: |
           set -euo pipefail
@@ -83,7 +89,7 @@ jobs:
             --torch_version "${TORCH_VERSION}" \
             --git_commit "${SOURCE_SHA:0:6}" \
             --outputdir output \
-            -f dist/*.whl
+            -f dist-manylinux/*.whl
 
       - name: 保存发布 wheel
         uses: actions/upload-artifact@v4
